@@ -91,6 +91,37 @@ describe("createRasterFontOptions", () => {
   });
 });
 
+describe("createRasterFontOptions in a long-running process", () => {
+  it("probes again after finding no font, and finds a font installed later", () => {
+    const installed: string[] = [];
+    const calls: string[][] = [];
+    const probe: RasterFontProbe = (families, fallbackFamily) => {
+      calls.push([...families]);
+      return fakeProbe(installed).probe(families, fallbackFamily);
+    };
+    const options = createRasterFontOptions(probe);
+    expect(() => options(PYRIDINE_SVG)).toThrow(NO_TEXT_FONT_MESSAGE);
+    expect(() => options(PYRIDINE_SVG)).toThrow(NO_TEXT_FONT_MESSAGE);
+    expect(calls).toHaveLength(2);
+    installed.push("Wingdings", "Liberation Sans");
+    expect(options(PYRIDINE_SVG)).toEqual({ sansSerifFamily: "Liberation Sans", serifFamily: "Liberation Sans", defaultFontFamily: "Liberation Sans" });
+    const probes = calls.length;
+    options(PYRIDINE_SVG);
+    expect(calls).toHaveLength(probes);
+  });
+
+  it("treats a probe that throws as Arial present, keeping resvg-js's defaults", () => {
+    let probes = 0;
+    const options = createRasterFontOptions(() => {
+      probes += 1;
+      throw new Error("probe failed");
+    });
+    expect(options(PYRIDINE_SVG)).toBeUndefined();
+    expect(options(PYRIDINE_SVG)).toBeUndefined();
+    expect(probes).toBe(1);
+  });
+});
+
 describe("svgHasText", () => {
   it("finds non-blank text only", () => {
     expect(svgHasText(PYRIDINE_SVG)).toBe(true);

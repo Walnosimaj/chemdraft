@@ -240,7 +240,7 @@ fn require_text_font(
         return Ok(());
     }
     Err(format!(
-        "Could not export {}: no font for text is installed. Install a font such as Liberation Sans and try again.",
+        "Could not export {}: no font for text is installed. Install a font such as Liberation Sans, then restart ChemDraft.",
         format.label()
     ))
 }
@@ -1193,11 +1193,11 @@ mod tests {
         );
         assert_eq!(
             require_text_font(&pyridine, repair.text_font_installed, RasterExportFormat::Png),
-            Err("Could not export PNG: no font for text is installed. Install a font such as Liberation Sans and try again.".to_string())
+            Err("Could not export PNG: no font for text is installed. Install a font such as Liberation Sans, then restart ChemDraft.".to_string())
         );
         assert_eq!(
             require_text_font(&pyridine, false, RasterExportFormat::Jpeg),
-            Err("Could not export JPEG: no font for text is installed. Install a font such as Liberation Sans and try again.".to_string())
+            Err("Could not export JPEG: no font for text is installed. Install a font such as Liberation Sans, then restart ChemDraft.".to_string())
         );
 
         let mut db = crate::fonts::test_fontdb(&[("Wingdings", 400), ("DejaVu Sans", 400)]);
@@ -1210,6 +1210,14 @@ mod tests {
             ),
             Ok(())
         );
+    }
+
+    #[test]
+    fn raster_exports_use_the_repaired_shared_database() {
+        assert!(std::sync::Arc::ptr_eq(
+            &export_svg_options().fontdb,
+            &shared_fontdb()
+        ));
     }
 
     #[test]

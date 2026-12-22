@@ -108,15 +108,25 @@ export interface RasterFontOptionsRequest {
   refuseWithoutFont?: boolean;
 }
 
+/** `chooseRasterFont`, except that a probe that throws counts as Arial installed, so an export that would work is never broken. */
+function safeChooseRasterFont(probe: RasterFontProbe): RasterFontChoice {
+  try {
+    return chooseRasterFont(probe);
+  } catch {
+    return { kind: "unchanged" };
+  }
+}
+
 /**
  * Font options for drawing `svg` with resvg-js, or undefined to keep resvg-js's defaults. The probe runs
- * once, the first time an SVG with text is drawn, and its answer is kept.
+ * the first time an SVG with text is drawn and its answer is kept, except "no font", which is probed again
+ * next time so that a long-running process finds a font installed later.
  */
 export function createRasterFontOptions(probe: RasterFontProbe = createResvgFontProbe()) {
   let choice: RasterFontChoice | undefined;
   return (svg: string, { refuseWithoutFont = true }: RasterFontOptionsRequest = {}): ResvgFontOptions | undefined => {
     if (!svgHasText(svg)) return undefined;
-    choice ??= chooseRasterFont(probe);
+    if (choice === undefined || choice.kind === "none") choice = safeChooseRasterFont(probe);
     if (choice.kind === "stand-in") return standInFontOptions(choice.family);
     if (choice.kind === "none" && refuseWithoutFont) throw new Error(NO_TEXT_FONT_MESSAGE);
     return undefined;

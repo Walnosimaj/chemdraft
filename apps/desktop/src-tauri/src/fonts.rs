@@ -81,7 +81,8 @@ const MONOSPACE_STAND_INS: [&str; 5] = [
 /// What [`repair_generic_families`] found.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct GenericFamilyRepair {
-    /// False when neither Arial, a stand-in, nor the configured sans-serif family is installed.
+    /// True when a family the label request `Arial, Helvetica, sans-serif` (then `serif`) can end
+    /// in is installed: Arial, Helvetica, or the sans-serif or serif family after the repair.
     pub(crate) text_font_installed: bool,
 }
 
@@ -90,49 +91,73 @@ pub(crate) struct GenericFamilyRepair {
 /// The app writes `Arial, Helvetica, sans-serif`, and usvg appends `serif` as the last resort for
 /// every request. fontdb matches names exactly and takes its generic families from the last
 /// fontconfig alias it reads, which can name a font that is not installed (FreeSans on Fedora), so
-/// on a system without Arial every label would be dropped. Each generic family whose usual font
-/// (Arial, Times New Roman, Courier New) is installed is left exactly as it was, which keeps macOS
-/// and Windows unchanged.
+/// on a system without Arial every label would be dropped. A generic family is set only when the
+/// family it names is not installed, or when Arial is not installed; it then points at its usual
+/// font (Arial, Times New Roman, Courier New) if installed, else at the first installed stand-in.
+/// Where every configured family is installed and so is Arial (macOS, Windows), nothing changes.
 pub(crate) fn repair_generic_families(db: &mut usvg::fontdb::Database) -> GenericFamilyRepair {
     use usvg::fontdb::Family;
 
-    // The sans-serif family after repair, if it is installed; serif and monospace fall back to it.
-    let configured = db.family_name(&Family::SansSerif).to_string();
-    let sans_serif = match installed_family(db, "Arial") {
-        Some(arial) => Some(installed_family(db, &configured).unwrap_or(arial)),
-        None => {
-            let found = first_installed(db, &SANS_SERIF_STAND_INS)
-                .or_else(|| installed_family(db, &configured));
-            if let Some(family) = &found {
-                db.set_sans_serif_family(family.clone());
-            }
-            found
-        }
-    };
-
-    if installed_family(db, "Times New Roman").is_none() {
-        let configured = db.family_name(&Family::Serif).to_string();
-        if let Some(family) = first_installed(db, &SERIF_STAND_INS)
-            .or_else(|| installed_family(db, &configured))
-            .or_else(|| sans_serif.clone())
-        {
-            db.set_serif_family(family);
-        }
-    }
-
-    if installed_family(db, "Courier New").is_none() {
-        let configured = db.family_name(&Family::Monospace).to_string();
-        if let Some(family) = first_installed(db, &MONOSPACE_STAND_INS)
-            .or_else(|| installed_family(db, &configured))
-            .or_else(|| sans_serif.clone())
-        {
-            db.set_monospace_family(family);
-        }
-    }
+    let arial_installed = installed_family(db, "Arial").is_some();
+    let sans_serif = repair_generic(
+        db,
+        arial_installed,
+        Family::SansSerif,
+        "Arial",
+        &SANS_SERIF_STAND_INS,
+        None,
+    );
+    let serif = repair_generic(
+        db,
+        arial_installed,
+        Family::Serif,
+        "Times New Roman",
+        &SERIF_STAND_INS,
+        sans_serif.clone(),
+    );
+    repair_generic(
+        db,
+        arial_installed,
+        Family::Monospace,
+        "Courier New",
+        &MONOSPACE_STAND_INS,
+        sans_serif.clone().or_else(|| serif.clone()),
+    );
 
     GenericFamilyRepair {
-        text_font_installed: sans_serif.is_some(),
+        text_font_installed: arial_installed
+            || installed_family(db, "Helvetica").is_some()
+            || sans_serif.is_some()
+            || serif.is_some(),
     }
+}
+
+/// Repair one generic family (see [`repair_generic_families`]) and return the family it names
+/// afterwards, if that is installed.
+fn repair_generic(
+    db: &mut usvg::fontdb::Database,
+    arial_installed: bool,
+    generic: usvg::fontdb::Family<'_>,
+    usual: &str,
+    stand_ins: &[&str],
+    last_resort: Option<String>,
+) -> Option<String> {
+    use usvg::fontdb::Family;
+
+    let configured = installed_family(db, db.family_name(&generic));
+    if arial_installed && configured.is_some() {
+        return configured;
+    }
+    let family = installed_family(db, usual)
+        .or_else(|| first_installed(db, stand_ins))
+        .or(configured)
+        .or(last_resort)?;
+    match generic {
+        Family::Serif => db.set_serif_family(family.clone()),
+        Family::Monospace => db.set_monospace_family(family.clone()),
+        _ => db.set_sans_serif_family(family.clone()),
+    }
+    Some(family)
 }
 
 fn first_installed(db: &usvg::fontdb::Database, families: &[&str]) -> Option<String> {
@@ -323,27 +348,103 @@ mod tests {
     }
 
     #[test]
-    fn generic_families_are_unchanged_when_arial_and_its_companions_are_installed() {
-        let faces = [
+    fn with_arial_installed_aliases_to_absent_fonts_point_at_the_usual_fonts() {
+        // Fedora: Arial installed, generic families aliased to FreeSans, FreeSerif and FreeMono.
+        let mut db = test_fontdb(&[
             ("Liberation Sans", 400),
             ("Arial", 400),
             ("Times New Roman", 400),
             ("Courier New", 400),
-        ];
-        let mut db = test_fontdb(&faces);
+        ]);
         let repair = repair_generic_families(&mut db);
         assert!(repair.text_font_installed);
-        assert_eq!(generic_families(&db), ["FreeSans", "FreeSerif", "FreeMono"]);
+        assert_eq!(
+            generic_families(&db),
+            ["Arial", "Times New Roman", "Courier New"]
+        );
         assert_eq!(label_face(&db, 400).as_deref(), Some("Arial-400"));
+
+        // Without Times New Roman and Courier New, serif and monospace take their stand-ins.
+        let mut db = test_fontdb(&[
+            ("Arial", 400),
+            ("Liberation Serif", 400),
+            ("DejaVu Sans Mono", 400),
+        ]);
+        repair_generic_families(&mut db);
+        assert_eq!(
+            generic_families(&db),
+            ["Arial", "Liberation Serif", "DejaVu Sans Mono"]
+        );
+    }
+
+    #[test]
+    fn nothing_changes_when_arial_and_every_configured_family_are_installed() {
+        let mut db = test_fontdb(&[
+            ("Arial", 400),
+            ("Liberation Sans", 400),
+            ("Liberation Serif", 400),
+            ("FreeSans", 400),
+            ("FreeSerif", 400),
+            ("FreeMono", 400),
+        ]);
+        assert!(repair_generic_families(&mut db).text_font_installed);
+        assert_eq!(generic_families(&db), ["FreeSans", "FreeSerif", "FreeMono"]);
 
         // fontdb's own defaults, as on macOS and Windows.
         let mut db = usvg::fontdb::Database::new();
-        for face in test_fontdb(&faces).faces() {
+        for face in test_fontdb(&[
+            ("Arial", 400),
+            ("Times New Roman", 400),
+            ("Courier New", 400),
+        ])
+        .faces()
+        {
             db.push_face_info(face.clone());
         }
         let before = generic_families(&db);
         repair_generic_families(&mut db);
         assert_eq!(generic_families(&db), before);
+    }
+
+    #[test]
+    fn helvetica_alone_or_a_serif_alone_still_draws_labels() {
+        let mut db = test_fontdb(&[("Wingdings", 400), ("Helvetica", 400)]);
+        assert!(repair_generic_families(&mut db).text_font_installed);
+        assert_eq!(label_face(&db, 400).as_deref(), Some("Helvetica-400"));
+
+        let mut db = test_fontdb(&[("Wingdings", 400), ("Liberation Serif", 400)]);
+        assert!(repair_generic_families(&mut db).text_font_installed);
+        assert_eq!(
+            generic_families(&db),
+            ["FreeSans", "Liberation Serif", "Liberation Serif"]
+        );
+        assert_eq!(label_face(&db, 400).as_deref(), Some("LiberationSerif-400"));
+    }
+
+    #[test]
+    fn the_shared_database_has_been_repaired() {
+        // The database every raster export uses (`export::export_svg_options`).
+        let db = shared_fontdb();
+        // Serif and monospace fall back to sans-serif, so all three are installed with any of these.
+        if std::iter::once("Arial")
+            .chain(SANS_SERIF_STAND_INS)
+            .any(|family| installed_family(&db, family).is_some())
+        {
+            for generic in [Family::SansSerif, Family::Serif, Family::Monospace] {
+                let name = db.family_name(&generic);
+                assert!(
+                    installed_family(&db, name).is_some(),
+                    "{name} is not installed"
+                );
+            }
+        }
+        let mut fresh = (*db).clone();
+        assert_eq!(
+            shared_fontdb_has_text_font(),
+            repair_generic_families(&mut fresh).text_font_installed
+        );
+        // The repair is settled: running it again changes nothing.
+        assert_eq!(generic_families(&fresh), generic_families(&db));
     }
 
     #[test]

@@ -1278,13 +1278,16 @@ export async function renderSmilesToAssets(
     background: background === "white" ? "#ffffff" : "transparent"
   });
   const cropped = cropDocumentSvgToContent(exported.contents, document, padding, background, false, options.style);
-  const png = svgToPng(cropped.svg, width, options.style, options.dpi);
+  // Drawn when first read, so SVG-only output never depends on a font for the PNG (rasterFonts.ts).
+  let png: Uint8Array | undefined;
 
   return {
     name,
     smiles: built.smiles,
     svg: cropped.svg,
-    png,
+    get png() {
+      return png ??= svgToPng(cropped.svg, width, options.style, options.dpi);
+    },
     engine: built.engine,
     layout: built.layout,
     stereoCenters: built.stereoCenters,
