@@ -37,6 +37,9 @@ jobs:
       # `pnpm lint` is `tsc -p tsconfig.json --noEmit`. It is the only thing that typechecks tests —
       # vitest does not — and it has already caught an invalid option in a test that ran green.
       - run: pnpm lint
+        env:
+          # Type checking needs about 4.2 GB (December 2026); allow 6 GiB on this 16 GB runner.
+          NODE_OPTIONS: --max-old-space-size=6144
 
       - run: pnpm audit:engine3d-module
 
@@ -144,6 +147,9 @@ jobs:
       - run: pnpm install --frozen-lockfile
 
       - run: pnpm lint
+        env:
+          # Type checking needs about 4.2 GB (December 2026); allow 6 GiB on this 16 GB runner.
+          NODE_OPTIONS: --max-old-space-size=6144
 
       - run: pnpm audit:engine3d-module
 
