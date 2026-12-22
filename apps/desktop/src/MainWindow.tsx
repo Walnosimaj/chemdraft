@@ -25997,7 +25997,9 @@ export function MainWindow({
             if (overlay) {
               canvas.focus({ preventScroll: true });
             } else if (primaryPress
-              && (globalThis.document.activeElement === globalThis.document.body || globalThis.document.activeElement === globalThis.document.documentElement)
+              && (globalThis.document.activeElement === globalThis.document.body || globalThis.document.activeElement === globalThis.document.documentElement
+                // A tab-strip button (+, a tab, a close button) is not a control being edited, however it got focus.
+                || globalThis.document.activeElement?.closest(".document-tab-strip") != null)
               && !canvasFocusCompositionRef.current.active && !canvasFocusCompositionRef.current.recentKey
               && !isEditableTarget(event.target) && !isBlockedByModalDialog(event.target)) {
               // Page tools cancel default focus. Restore it only when no control owns it.
