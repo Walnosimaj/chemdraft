@@ -135,7 +135,6 @@ extern "C" {
     fn gdk_x11_display_get_xdisplay(display: *mut gdk::ffi::GdkDisplay) -> *mut c_void;
     fn gdk_x11_display_error_trap_push(display: *mut gdk::ffi::GdkDisplay);
     fn gdk_x11_display_error_trap_pop(display: *mut gdk::ffi::GdkDisplay) -> c_int;
-    fn gdk_x11_display_get_user_time(display: *mut gdk::ffi::GdkDisplay) -> u32;
     fn gdk_x11_window_set_user_time(window: *mut gdk::ffi::GdkWindow, timestamp: u32);
 }
 #[link(name = "X11")]
@@ -410,7 +409,7 @@ fn x11_focus_holder(native: &gtk::ApplicationWindow) -> (state::FocusHolder, Str
 /// sees can focus the palette. The returned text records what happened, for the diagnostic.
 ///
 /// Dialogs use it too (`take_dialog_click_focus`, and `dialog_focus_linux.rs` with the user time
-/// of the request that showed the dialog).
+/// recorded when the dialog was asked for).
 pub(crate) fn take_x11_click_focus(native: &gtk::ApplicationWindow, timestamp: u32) -> String {
     const REVERT_TO_PARENT: c_int = 2;
 
@@ -469,18 +468,6 @@ fn take_dialog_click_focus(native: &gtk::ApplicationWindow, label: &str, timesta
     crate::palette_focus_acquire_log(format_args!(
         "linux-dialog-focus label={label} trigger=click xsetinputfocus={sent}"
     ));
-}
-
-/// GDK's latest user-input time (the last key or button press it saw) on this X11 display: the
-/// timestamp of the request that showed a dialog. 0 when there is none, or not on X11.
-pub(crate) fn x11_user_time(native: &gtk::ApplicationWindow) -> u32 {
-    let display = native.display();
-    if !display.backend().is_x11() {
-        return 0;
-    }
-    let display_ptr: *mut gdk::ffi::GdkDisplay = display.to_glib_none().0;
-    // SAFETY: GTK's main thread, on an X11 display (checked above); reads one display field.
-    unsafe { gdk_x11_display_get_user_time(display_ptr) }
 }
 
 /// Map a hidden X11 window again without the window manager activating it. GDK refreshes a

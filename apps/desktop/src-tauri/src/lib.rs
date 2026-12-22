@@ -3661,7 +3661,41 @@ fn restore_utility_window<R: Runtime>(
     #[cfg(not(any(target_os = "macos", windows)))]
     {
         let _ = (main, anchor, below);
+        #[cfg(target_os = "linux")]
+        prepare_linux_restore(window, main);
         window.show().map_err(|error| error.to_string())
+    }
+}
+
+/// Linux, main thread, just before the restore after a native prompt shows `window` again. A
+/// dialog the user asked for while the prompt was open (Export reporting ready behind a file
+/// chooser) gets `show_on_main`'s preparation, so it takes the keyboard as a direct reveal does
+/// instead of leaving keys on the document. A dialog the prompt only hid is shown as before. A
+/// plugin panel is mapped without activation, as `reveal_plugin_panel` maps it.
+#[cfg(target_os = "linux")]
+fn prepare_linux_restore<R: Runtime>(
+    window: &tauri::WebviewWindow<R>,
+    main: &tauri::WebviewWindow<R>,
+) {
+    let label = window.label();
+    let requested = UTILITY_SUSPENSION
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .requested(label);
+    match dialog_windows::linux_restore_show(
+        dialog_windows::is_dialog_label(label),
+        is_plugin_panel_window_label(label),
+        requested,
+    ) {
+        dialog_windows::LinuxRestoreShow::RequestedDialog => {
+            dialog_windows::focus_linux::prepare_show(window, main)
+        }
+        dialog_windows::LinuxRestoreShow::PanelWithoutActivation => {
+            if let Ok(native) = window.gtk_window() {
+                panel_window::linux::map_without_activation(&native);
+            }
+        }
+        dialog_windows::LinuxRestoreShow::Unchanged => {}
     }
 }
 
@@ -9868,6 +9902,9 @@ async fn toggle_preferences_window(
     app: tauri::AppHandle,
     keyboard: Option<bool>,
 ) -> Result<(), String> {
+    // Linux X11: the user time of the input asking for Preferences, read before window creation
+    // can let a later press through; its reveal asks for the keyboard with it.
+    utility_window::record_opening_user_time(&app, PREFERENCES_WINDOW_LABEL)?;
     let _creation = lock_window_creation()?;
     ensure_preferences_window(&app, keyboard.unwrap_or(false)).map(|_| ())
 }
