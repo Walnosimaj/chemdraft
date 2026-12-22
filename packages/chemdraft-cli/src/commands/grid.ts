@@ -273,9 +273,13 @@ export async function renderGrid(
     false,
     args.style
   );
+  // Drawn when first read, so SVG-only output never depends on a font for the PNG (rasterFonts.ts).
+  let png: Uint8Array | undefined;
   return {
     svg: cropped.svg,
-    png: svgToPng(cropped.svg, args.width, args.style, args.dpi),
+    get png() {
+      return png ??= svgToPng(cropped.svg, args.width, args.style, args.dpi);
+    },
     document,
     viewBox: cropped.viewBox,
     columns: layout.columns,
