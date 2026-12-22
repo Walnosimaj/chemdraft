@@ -1416,6 +1416,7 @@ const CUT_DOCUMENT_CHANGED_STATUS = "Cut copied the selection but deleted nothin
 const CUT_OBJECTS_CHANGED_STATUS = "Cut copied the selection but deleted nothing: the selection changed while it was being copied";
 // A Cut whose delete commit was refused or changed nothing: the clipboard holds the copy, and nothing is deleted.
 const CUT_DELETED_NOTHING_STATUS = "Cut copied the selection but deleted nothing";
+const PASTE_TAB_CHANGED_STATUS = "Paste canceled: you changed tabs. Paste again.";
 interface ClipboardCutOrigin { tabId: string; documentIdentity: number; source: ChemDraftDocument }
 /** What the delete half of a Cut did. `reported`: the commit already put its refusal on the status line (and again in a microtask). */
 type ClipboardCutDeleteOutcome = { deleted: true } | { deleted: false; status: string; reported?: boolean };
@@ -8467,12 +8468,15 @@ export function MainWindow({
     } : point;
   }, [activePage.height, activePage.margin.left, activePage.margin.top, activePage.width]);
 
-  // Capture before any clipboard read or depiction awaits. The optional pointer also
+  // Capture the tab's document life and placement before any clipboard read or depiction awaits. The key
+  // survives a switch away and back, but changes when the document is replaced. The optional pointer also
   // identifies the repeat-paste sequence; resolving it again at commit can reset that sequence.
   const captureClipboardPasteAnchor = useCallback(() => {
     const pointer = pastePointerPagePoint();
-    return { pointer, point: pointer ?? viewportCentrePagePoint(), imagePoint: viewportCentrePagePoint(false) };
-  }, [pastePointerPagePoint, viewportCentrePagePoint]);
+    const tabId = activeDocumentTabIdRef.current;
+    return { tabId, documentKey: requestDocumentKey(tabId), pointer,
+      point: pointer ?? viewportCentrePagePoint(), imagePoint: viewportCentrePagePoint(false) };
+  }, [pastePointerPagePoint, requestDocumentKey, viewportCentrePagePoint]);
 
   const clearScheduledTextEditorFocus = useCallback(() => {
     textEditorFocusTimeoutsRef.current.forEach((timeoutId) => window.clearTimeout(timeoutId));
@@ -8723,6 +8727,12 @@ export function MainWindow({
     setFreeformNativeBond(undefined);
   }, [assignHoveredNativeDeleteTarget]);
 
+  const refusePasteAfterTabChange = useCallback((anchor: ReturnType<typeof captureClipboardPasteAnchor>): boolean => {
+    if (activeDocumentTabIdRef.current === anchor.tabId &&
+      requestDocumentKeysRef.current.get(anchor.tabId) === anchor.documentKey) return false;
+    setStatus(PASTE_TAB_CHANGED_STATUS);
+    return true;
+  }, []);
   // A paste is a write (`userEditsRef`) based on the document it is built from: the one showing as it
   // commits (an asynchronous paste first checks that the document is still the one it read). Nothing can
   // commit in between, so the check never refuses it; a refusal would go on the status line.
@@ -8745,7 +8755,7 @@ export function MainWindow({
   // clear the preceding paste's placement while loading/verifying its depiction.
   const commitClipboardPaste = useCallback((nextDocument: ChemDraftDocument, anchor: ReturnType<typeof captureClipboardPasteAnchor>, label?: string,
     nativePayload?: ChemDraftSelectionClipboardPayload, options?: { replaceRadicalDots?: boolean }): boolean => {
-    if (refusePasteDuringHeldGesture()) return false;
+    if (refusePasteAfterTabChange(anchor) || refusePasteDuringHeldGesture()) return false;
     const before = documentRef.current;
     if (nextDocument === before) return false;
     if (refuseStalePaste(before, nextDocument)) return false;
@@ -8768,11 +8778,11 @@ export function MainWindow({
     if (!commitDocumentChange(placed, label, false, undefined, preserveChemistry("paste"), true)) return false;
     selectionClipboardPasteStateRef.current = { ...placement.state, document: documentRef.current };
     return true;
-  }, [commitDocumentChange, commitDocumentChangeWithPageFit, refusePasteDuringHeldGesture, refuseStalePaste]);
+  }, [commitDocumentChange, commitDocumentChangeWithPageFit, refusePasteAfterTabChange, refusePasteDuringHeldGesture, refuseStalePaste]);
 
   const applySyncClipboardPayload = useCallback((detectedPayload: ClipboardDetectedPayload, anchor: ReturnType<typeof captureClipboardPasteAnchor>) => {
     if (quitInteractionRef.current) { setStatus("Paste canceled while quitting"); return; }
-    if (refusePasteDuringHeldGesture()) return;
+    if (refusePasteAfterTabChange(anchor) || refusePasteDuringHeldGesture()) return;
     const result = applyClipboardPastePayload(
       documentRef.current,
       detectedPayload,
@@ -8793,7 +8803,7 @@ export function MainWindow({
     // of the document entry we just recorded. Double-click still opens the editor.
     resetPasteUiState();
     setStatus(result.status);
-  }, [commitClipboardPaste, commitDocumentChangeWithPageFit, refusePasteDuringHeldGesture, refuseStalePaste, resetPasteUiState, textStyleDefaults]);
+  }, [commitClipboardPaste, commitDocumentChangeWithPageFit, refusePasteAfterTabChange, refusePasteDuringHeldGesture, refuseStalePaste, resetPasteUiState, textStyleDefaults]);
 
   // SMILES → editable 2D structure with stereochemistry. The depiction engines are loaded
   // on demand. Parser/chemistry refusals retain text fallback; worker failures reach status.
@@ -8805,6 +8815,7 @@ export function MainWindow({
         setStatus("Paste canceled while quitting");
         return { outcome: "terminal" as const };
       }
+      if (refusePasteAfterTabChange(anchor)) return { outcome: "terminal" as const };
       if (signal.aborted) return { outcome: "terminal" as const };
     };
     setStatus("Drawing the pasted SMILES…");
@@ -8897,7 +8908,7 @@ export function MainWindow({
         ? reason : `Clipboard SMILES could not be placed: ${reason}`);
       return { outcome: reason === "The document changed while preparing SMILES paste; paste again." ? "terminal" : "no-structure", failed: true, reason };
     }
-  }, [commitClipboardPaste, resetPasteUiState]);
+  }, [commitClipboardPaste, refusePasteAfterTabChange, resetPasteUiState]);
 
   const applyTableClipboardResult = useCallback((parsed: ClipboardTableResult, anchor: ReturnType<typeof captureClipboardPasteAnchor>) => {
     smilesListPasteAbortRef.current?.abort();
@@ -8924,6 +8935,7 @@ export function MainWindow({
         setStatus("Paste canceled while quitting");
         return { outcome: "terminal" as const, pasteAsText: false };
       }
+      if (refusePasteAfterTabChange(anchor)) return { outcome: "terminal" as const, pasteAsText: false };
       if (signal.aborted) return { outcome: "terminal" as const, pasteAsText: false };
       if (checkDocument && documentRef.current !== pasteDocument) {
         setStatus("No SMILES structures were pasted; 1 item failed: The document changed while preparing SMILES paste; paste again.");
@@ -8992,7 +9004,7 @@ export function MainWindow({
         `${failureCount} item${failureCount === 1 ? "" : "s"} failed: ${firstReason}` +
         (error instanceof SmilesListPasteError ? "; pasted as text" : "") };
     });
-  }, [commitClipboardPaste, resetPasteUiState]);
+  }, [commitClipboardPaste, refusePasteAfterTabChange, resetPasteUiState]);
 
   const applyDetectedClipboardPayload = useCallback((detectedPayload: ClipboardDetectedPayload, anchor: ReturnType<typeof captureClipboardPasteAnchor>, rawPayload?: ClipboardReadPayload) => {
     smilesListPasteAbortRef.current?.abort();
@@ -9443,13 +9455,13 @@ export function MainWindow({
       readFailure = error instanceof Error ? error.message : String(error);
     }
     if (quitInteractionRef.current) { setStatus("Paste canceled while quitting"); return; }
-    if (refusePasteDuringHeldGesture()) return;
+    if (refusePasteAfterTabChange(anchor) || refusePasteDuringHeldGesture()) return;
     // Prefer the native private flavor, then other native content. The event snapshot is a
     // fallback when the native clipboard was busy or empty; DataTransfer is no longer readable here.
     for (const candidate of [rawPayload, fallbackPayload]) {
       const unguardedPayload = await candidate;
       if (quitInteractionRef.current) { setStatus("Paste canceled while quitting"); return; }
-      if (refusePasteDuringHeldGesture()) return;
+      if (refusePasteAfterTabChange(anchor) || refusePasteDuringHeldGesture()) return;
       if (!unguardedPayload) continue;
       const guarded = guardedClipboardPasteDecision(unguardedPayload);
       if (guarded.kind === "refused") { setStatus(guarded.message); return; }
@@ -9480,7 +9492,7 @@ export function MainWindow({
       ? `Couldn't read the clipboard: ${readFailure}`
       : "Couldn't paste: the clipboard contains no supported drawing or text content.");
   }, [applyDetectedClipboardPayload, applySelectionClipboardPayload, applyTableClipboardResult, captureClipboardPasteAnchor,
-    refusePasteDuringHeldGesture]);
+    refusePasteAfterTabChange, refusePasteDuringHeldGesture]);
 
   const updateTextObjectContent = useCallback((objectId: string, text: string, change?: NativeTextEditorChange) => {
     // Typing into a box still being dragged out ends the drag-out first, so it never writes over the typing.
@@ -16717,7 +16729,7 @@ export function MainWindow({
       }
       void domPayload.then((unguardedPayload) => {
         if (quitInteractionRef.current) { setStatus("Paste canceled while quitting"); return; }
-        if (refusePasteDuringHeldGesture()) return;
+        if (refusePasteAfterTabChange(anchor) || refusePasteDuringHeldGesture()) return;
         const guarded = guardedClipboardPasteDecision(unguardedPayload);
         if (guarded.kind === "refused") { setStatus(guarded.message); return; }
         const { payload, decision } = guarded;
@@ -16736,6 +16748,7 @@ export function MainWindow({
           applySelectionClipboardPayload(selectionClipboardPayloadRef.current, anchor);
         }
       }).catch((error: unknown) => {
+        if (refusePasteAfterTabChange(anchor)) return;
         setStatus(`Couldn't read the clipboard: ${error instanceof Error ? error.message : String(error)}`);
       });
     };
@@ -16751,7 +16764,7 @@ export function MainWindow({
       window.removeEventListener("paste", handlePaste);
     };
   }, [applyDetectedClipboardPayload, applySelectionClipboardPayload, applyTableClipboardResult, captureClipboardCutOrigin, captureClipboardPasteAnchor, copySelectionToClipboard,
-    finishClipboardCut, heldGestureRefusesEdits, interactionSessions, pasteClipboard, refusePasteDuringHeldGesture, shortcutPlatform]);
+    finishClipboardCut, heldGestureRefusesEdits, interactionSessions, pasteClipboard, refusePasteAfterTabChange, refusePasteDuringHeldGesture, shortcutPlatform]);
 
   const clearFreehandArtPreview = useCallback(() => {
     if (freehandArtPreviewFrameRef.current !== undefined) {
