@@ -5,7 +5,8 @@ interface Segment { a: Point; b: Point }
 export interface AnnotationLeader {
   index: number;
   points: Point[];
-  /** True only for an atom enclosed by bond geometry; paint this route below bonds. */
+  /** True when the route crosses bond geometry: an atom enclosed by bonds, or a straight
+   * work-limit fallback that crosses a bond. Paint such a route below bonds. */
   crossesBonds: boolean;
   /** Final slot; relocation preserves the label's atom assignment. */
   label: AnnotationLabelBox;
@@ -48,23 +49,59 @@ function freeDirections(atom: AnnotationAtom, neighbors: readonly Point[], cente
   }).sort((a, b) => b.score - a.score).map(entry => entry.direction);
 }
 
+/** Counted work limits for routing. Units are obstruction tests, path-search scans and slot
+ * checks, never elapsed time, so every machine draws the same picture for the same input.
+ * Each label may spend at most `perLabel`. All labels share `total`, except that every label
+ * still to route keeps `reservePerLabel` of it, so one hopeless label cannot starve labels that
+ * would route quickly; the whole call spends at most total + labels × reservePerLabel. Work is
+ * charged before it starts (a detour list or obstacle tree is paid for before it is built), so
+ * a label never spends past its share and the reported units are the ones spent. A label
+ * that runs out gets a straight leader to a label position that overlaps no other label.
+ * Measured (2026-12): ordinary molecules use under 1,000 units per label; the most expensive
+ * label in the existing tests (a degenerate seeded layout) uses 235,524. */
+export const ANNOTATION_LEADER_WORK_LIMITS = { perLabel: 1_000_000, total: 4_000_000, reservePerLabel: 25_000 } as const;
+
+class WorkLimitReached extends Error {}
+
 /** Route fitted annotation geometry without changing label order or assignments.
  * Leaders leave through a free angular sector, then take a visibility path around labels, bond
  * strokes and earlier leaders. Relocate inaccessible slots before considering an enclosed atom
  * for a direct route beneath the bonds.
  * All coordinates use the same fitted geometry as annotationBondLines/layoutAtomAnnotationLabels.
  */
-export function routeAtomAnnotationLeaders(input: {
+export function routeAtomAnnotationLeaders(input: AnnotationLeaderInput): AnnotationLeader[] {
+  return routeAtomAnnotationLeadersMeasured(input).leaders;
+}
+
+interface AnnotationLeaderInput {
   atoms: readonly AnnotationAtom[];
   bonds: readonly { from: number; to: number }[];
   bondLines: readonly { x1: number; y1: number; x2: number; y2: number }[];
   labels: readonly (AnnotationLabelBox & { index: number })[];
   fitScale: number;
   atomFontSize: number;
-}): AnnotationLeader[] {
+}
+
+/** Internal to this file's exports (not the package index): routes like
+ * routeAtomAnnotationLeaders and reports the counted work. `work` and `limited` follow the
+ * returned leaders. `limits` exists for tests of the limit path. */
+export function routeAtomAnnotationLeadersMeasured(
+  input: AnnotationLeaderInput,
+  limits: { perLabel: number; total: number; reservePerLabel: number } = ANNOTATION_LEADER_WORK_LIMITS
+): { leaders: AnnotationLeader[]; work: number[]; limited: boolean[]; totalWork: number } {
   const { atoms } = input;
   const labels = input.labels.map(label => ({ ...label }));
-  if (!atoms.length) return [];
+  if (!atoms.length) return { leaders: [], work: [], limited: [], totalWork: 0 };
+  let totalWork = 0;
+  let labelWork = 0;
+  let labelLimit = 0;
+  // Charged before the work it pays for: work that would pass the limit never starts, and the
+  // count is what was actually spent.
+  const charge = (units: number) => {
+    if (labelWork + units > labelLimit) throw new WorkLimitReached();
+    labelWork += units;
+  };
+  const workByIndex = new Map<number, { work: number; limited: boolean }>();
   const scale = input.fitScale;
   const gap = Math.max(0.05, 1.5 * scale);
   const minimumLength = 2 * gap;
@@ -119,7 +156,8 @@ export function routeAtomAnnotationLeaders(input: {
     const target = targets.get(label.index);
     return atom && target ? Math.hypot(atom.x - target.x, atom.y - target.y) : Infinity;
   };
-  for (const label of [...labels].sort((a, b) => distanceToLabel(a) - distanceToLabel(b))) {
+  const routingOrder = [...labels].sort((a, b) => distanceToLabel(a) - distanceToLabel(b));
+  for (const [position, label] of routingOrder.entries()) {
     const atom = byIndex.get(label.index);
     if (!atom) continue;
     const ownBox = atomBoxes.find(box => box.index === atom.index)!;
@@ -135,6 +173,43 @@ export function routeAtomAnnotationLeaders(input: {
         .sort((a, b) => Math.hypot(a.x - atom.x, a.y - atom.y) - Math.hypot(b.x - atom.x, b.y - atom.y));
       const direction = freeDirections(atom, neighborsOf(atom.index), center)[0];
       return [start, edges[0] ?? { x: atom.x + Math.cos(direction) * minimumLength, y: atom.y + Math.sin(direction) * minimumLength }];
+    };
+    // Work-limit fallback helpers. Their cost is bounded by the drawing size, not by search.
+    const straightCrossesBonds = (a: Point, b: Point): boolean => {
+      const from = { x: a.x + (b.x - a.x) * 1e-5, y: a.y + (b.y - a.y) * 1e-5 };
+      if (bondAxes.some(segment => intersects(from, b, segment.a, segment.b))) return true;
+      return strokes.some(segment => {
+        // Strokes incident to the atom: ignore only the tiny part beneath them at the origin.
+        if (Math.min(Math.hypot(segment.a.x - atom.x, segment.a.y - atom.y),
+          Math.hypot(segment.b.x - atom.x, segment.b.y - atom.y)) <= 4 * scale) {
+          const fraction = Math.min(0.9, 4 * scale / Math.hypot(b.x - a.x, b.y - a.y));
+          return intersects({ x: a.x + (b.x - a.x) * fraction, y: a.y + (b.y - a.y) * fraction }, b, segment.a, segment.b);
+        }
+        return intersects(a, b, segment.a, segment.b);
+      });
+    };
+    const placeClearOfLabels = (slot: AnnotationLabelBox) => {
+      const own = labels.indexOf(label);
+      if (labels.every((other, i) => i === own || !annotationLabelBoxesOverlap(slot, other))) return;
+      const extent = [...atoms, ...strokes.flatMap(s => [s.a, s.b]), ...labels.flatMap(box => corners(box))];
+      const right = Math.max(...extent.map(p => p.x));
+      const step = Math.max(slot.height + gap * 4, 12 * scale);
+      const candidates: AnnotationLabelBox[] = [];
+      for (let ring = 1; ring <= 6; ring++) {
+        for (let direction = 0; direction < 32; direction++) {
+          const angle = direction * Math.PI / 16;
+          candidates.push({ ...slot, x: slot.x + Math.cos(angle) * ring * step, y: slot.y + Math.sin(angle) * ring * step });
+        }
+      }
+      const clearOfLabels = (box: AnnotationLabelBox) => labelBoxes.every((other, i) => i === own || !annotationLabelBoxesOverlap(box, other));
+      const chosen = candidates.find(candidate => {
+        const box = padded(candidate);
+        return clearOfLabels(box) && !insideRing(box) && !atomBoxes.some(other => annotationLabelBoxesOverlap(box, other)) &&
+          !strokes.some(s => segmentIntersectsBox(s.a, s.b, box));
+      }) ?? candidates.find(candidate => clearOfLabels(padded(candidate))) ??
+        // Beyond every label, atom and stroke: always clear.
+        { ...slot, x: right + gap * 4, y: atom.y - slot.height / 2 };
+      Object.assign(slot, { x: chosen.x, y: chosen.y });
     };
     const search = (slot: AnnotationLabelBox, avoidLeaders = true, geometryOnly = false): Point[] => {
       const targetBox = padded(slot);
@@ -159,9 +234,13 @@ export function routeAtomAnnotationLeaders(input: {
         { x: targetBox.x - gap, y: targetBox.y + targetBox.height / 2 },
         { x: targetBox.x + targetBox.width + gap, y: targetBox.y + targetBox.height / 2 }
       ];
+      const reserved = departures.filter(segment => segment.index !== atom.index && Math.hypot(segment.a.x - atom.x, segment.a.y - atom.y) > gap);
+      // Building the obstacle trees and detour list is linear in their sizes: charge it first.
+      const detourCount = 4 * boxes.length + (avoidLeaders ? 4 * reserved.length + 8 * previous.length : 0) +
+        8 * (strokes.length + bondAxes.length);
+      charge(boxes.length + detourCount + reserved.length + previous.length);
       // Corners lie just outside the hard obstacles. Earlier bends also supply detour vertices.
       const detours = boxes.flatMap(box => corners(box, gap));
-      const reserved = departures.filter(segment => segment.index !== atom.index && Math.hypot(segment.a.x - atom.x, segment.a.y - atom.y) > gap);
       const boxIndex = obstacleIndex(boxes, box => box);
       const reservedIndex = obstacleIndex(reserved, segmentBounds);
       const previousIndex = obstacleIndex(previous, segmentBounds);
@@ -173,20 +252,24 @@ export function routeAtomAnnotationLeaders(input: {
       for (const segment of [...strokes, ...bondAxes]) {
         for (const p of [segment.a, segment.b]) detours.push(...corners({ ...p, width: 0, height: 0 }, gap));
       }
+      let unique: Point[] | undefined;
       const endpoint = (port: Point): Point => ({
         x: Math.max(slot.x, Math.min(slot.x + slot.width, port.x)),
         y: Math.max(slot.y, Math.min(slot.y + slot.height, port.y))
       });
       const unobstructed = (a: Point, b: Point, initial = false, terminal = false): boolean => {
+        charge(1);
         const bounds = segmentBounds({ a, b });
-        if (boxIndex(bounds, box => (!terminal || box !== targetBox) && segmentIntersectsBox(a, b, box))) return false;
-        if (avoidLeaders && reservedIndex(bounds, segment => intersects(a, b, segment.a, segment.b))) return false;
-        if (avoidLeaders && previousIndex(bounds, segment => intersects(a, b, segment.a, segment.b))) return false;
+        if (boxIndex(bounds, box => (charge(1), (!terminal || box !== targetBox) && segmentIntersectsBox(a, b, box)))) return false;
+        if (avoidLeaders && reservedIndex(bounds, segment => (charge(1), intersects(a, b, segment.a, segment.b)))) return false;
+        if (avoidLeaders && previousIndex(bounds, segment => (charge(1), intersects(a, b, segment.a, segment.b)))) return false;
         if (axisIndex(bounds, segment => {
+          charge(1);
           const from = initial ? { x: a.x + (b.x - a.x) * 1e-5, y: a.y + (b.y - a.y) * 1e-5 } : a;
           return intersects(from, b, segment.a, segment.b);
         })) return false;
         return !strokeIndex(bounds, segment => {
+          charge(1);
           // Centered parallel strokes extend either side of a vertex. Allow the tiny part
           // beneath those incident strokes at the origin, never an entry into the ring.
           if (initial && Math.min(
@@ -208,6 +291,7 @@ export function routeAtomAnnotationLeaders(input: {
       const finish = (path: Point[]): Point[] => [...path, endpoint(path[path.length - 1])];
       const connections = new Map<string, boolean>();
       const clear = (a: Point, b: Point, initial = false): boolean => {
+        charge(1);
         if (initial) return unobstructed(a, b, true);
         const from = `${a.x},${a.y}`, to = `${b.x},${b.y}`;
         const key = from < to ? `${from}/${to}` : `${to}/${from}`;
@@ -231,7 +315,9 @@ export function routeAtomAnnotationLeaders(input: {
           const start = { x: atom.x + dx * textRadius, y: atom.y + dy * textRadius };
           const distance = Math.max(departureLength, textRadius + gap / 8);
           const exit = { x: atom.x + dx * distance, y: atom.y + dy * distance };
+          charge(1);
           if (!clear(start, exit, true)) continue;
+          charge(ports.length);
           const direct = [...ports].sort((a, b) =>
             Math.hypot(a.x - exit.x, a.y - exit.y) - Math.hypot(b.x - exit.x, b.y - exit.y)
           ).find(port => clear(exit, port));
@@ -239,8 +325,10 @@ export function routeAtomAnnotationLeaders(input: {
           departures.push({ start, exit });
         }
         if (!departures.length) continue;
-        const unique = new Map(detours.map(point => [`${point.x},${point.y}`, point]));
-        const nodes = [...departures.map(d => d.exit), ...ports, ...unique.values()];
+        // The deduplicated detours are no more than the detours already charged for.
+        unique ??= [...new Map(detours.map(point => [`${point.x},${point.y}`, point])).values()];
+        charge((departures.length + ports.length + unique.length) * (ports.length + 1));
+        const nodes = [...departures.map(d => d.exit), ...ports, ...unique];
         const goalStart = departures.length, goalEnd = goalStart + ports.length;
         const distances = nodes.map((_, i) => i < goalStart ? Math.hypot(nodes[i].x - departures[i].start.x, nodes[i].y - departures[i].start.y) : Infinity);
         const parents = nodes.map(() => -1);
@@ -249,6 +337,8 @@ export function routeAtomAnnotationLeaders(input: {
         // Multi-source A*: explore all valid departures together, rather than repeating the
         // same visibility search for each angular sector of a crowded drawing.
         for (;;) {
+          // One selection scan and one relaxation scan over the nodes.
+          charge(nodes.length * 2);
           let current = -1;
           for (let i = 0; i < nodes.length; i++) {
             if (!visited.has(i) && Number.isFinite(distances[i]) &&
@@ -274,73 +364,93 @@ export function routeAtomAnnotationLeaders(input: {
       return [];
     };
     // Avoiding previous leaders is a preference within the strict bond/text search.
-    const validSlot = (slot: AnnotationLabelBox) => !insideRing(padded(slot)) &&
+    const validSlot = (slot: AnnotationLabelBox) => (charge(1 + strokes.length + bondAxes.length), !insideRing(padded(slot))) &&
       !strokes.some(s => segmentIntersectsBox(s.a, s.b, padded(slot))) &&
       !bondAxes.some(s => segmentIntersectsBox(s.a, s.b, padded(slot)));
-    let points = validSlot(label) ? search(label) : [];
-    if (!points.length && validSlot(label)) points = search(label, false);
+    // Each label may spend its share, but never more than what the total has left. A label that
+    // runs out is drawn straight, so one hopeless label cannot starve the others.
+    labelWork = 0;
+    const laterReserve = (routingOrder.length - position - 1) * limits.reservePerLabel;
+    labelLimit = Math.min(limits.perLabel, Math.max(limits.reservePerLabel, limits.total - totalWork - laterReserve));
+    let points: Point[] = [];
     let crossesBonds = false;
-    if (!points.length) {
-      const molecularBounds = {
-        left: Math.min(...atoms.map(a => a.x)), right: Math.max(...atoms.map(a => a.x)),
-        top: Math.min(...atoms.map(a => a.y)), bottom: Math.max(...atoms.map(a => a.y))
-      };
-      const extent = [...atoms, ...strokes.flatMap(s => [s.a, s.b]), ...labels.flatMap(box => corners(box))];
-      const left = Math.min(...extent.map(p => p.x));
-      const right = Math.max(...extent.map(p => p.x));
-      const top = Math.min(...extent.map(p => p.y));
-      const bottom = Math.max(...extent.map(p => p.y));
-      const exterior = { ...label, x: right + gap * 8, y: bottom + gap * 8 };
-      const escape = search(exterior, false, true);
-      const step = Math.max(label.height + gap * 4, 12 * scale);
-      const candidates: AnnotationLabelBox[] = [exterior];
-      for (let ring = 1; ring <= 6; ring++) {
-        for (let direction = 0; direction < 32; direction++) {
-          const angle = direction * Math.PI / 16;
-          candidates.push({ ...label, x: label.x + Math.cos(angle) * ring * step, y: label.y + Math.sin(angle) * ring * step });
-        }
-      }
-      // All four exterior shelves are available, including beyond the original frame.
-      for (let i = 0; i <= labels.length; i++) {
-        candidates.push(
-          { ...label, x: left - label.width - gap * 4 - i * step, y: atom.y - label.height / 2 },
-          { ...label, x: right + gap * 4 + i * step, y: atom.y - label.height / 2 },
-          { ...label, x: atom.x - label.width / 2, y: top - label.height - gap * 4 - i * step },
-          { ...label, x: atom.x - label.width / 2, y: bottom + gap * 4 + i * step }
-        );
-      }
-      const clearSlots = candidates.filter(slot => {
-        const box = padded(slot);
-        // An enclosed atom cannot reach an exterior slot. Still try slots inside the
-        // molecule before deciding that a crossing is necessary.
-        if (!escape.length && (box.x < molecularBounds.left ||
-            box.y < molecularBounds.top ||
-            box.x + box.width > molecularBounds.right ||
-            box.y + box.height > molecularBounds.bottom)) return false;
-        return validSlot(slot) && !labelBoxes.some((other, i) => labels[i].index !== atom.index && annotationLabelBoxesOverlap(box, other)) &&
-          !atomBoxes.some(other => annotationLabelBoxesOverlap(box, other)) &&
-          !strokes.some(s => segmentIntersectsBox(s.a, s.b, box));
-      }).sort((a, b) => Math.hypot(a.x - label.x, a.y - label.y) - Math.hypot(b.x - label.x, b.y - label.y));
-      for (const slot of clearSlots) {
-        // Existing leaders may cross in a degenerate drawing; bonds and text stay hard
-        // obstacles. A previous route must never make an accessible atom look enclosed.
-        points = search(slot, false);
-        if (!points.length) continue;
-        Object.assign(label, slot);
-        break;
-      }
+    let limited = false;
+    try {
+      points = validSlot(label) ? search(label) : [];
+      if (!points.length && validSlot(label)) points = search(label, false);
       if (!points.length) {
-        // Only bond geometry can justify a crossing, independently of prior routes or text.
-        if (escape.length) {
-          points = escape;
-          Object.assign(label, exterior);
-        } else {
-          crossesBonds = true;
-          points = visibleFallback();
+        const molecularBounds = {
+          left: Math.min(...atoms.map(a => a.x)), right: Math.max(...atoms.map(a => a.x)),
+          top: Math.min(...atoms.map(a => a.y)), bottom: Math.max(...atoms.map(a => a.y))
+        };
+        const extent = [...atoms, ...strokes.flatMap(s => [s.a, s.b]), ...labels.flatMap(box => corners(box))];
+        const left = Math.min(...extent.map(p => p.x));
+        const right = Math.max(...extent.map(p => p.x));
+        const top = Math.min(...extent.map(p => p.y));
+        const bottom = Math.max(...extent.map(p => p.y));
+        const exterior = { ...label, x: right + gap * 8, y: bottom + gap * 8 };
+        const escape = search(exterior, false, true);
+        const step = Math.max(label.height + gap * 4, 12 * scale);
+        const candidates: AnnotationLabelBox[] = [exterior];
+        for (let ring = 1; ring <= 6; ring++) {
+          for (let direction = 0; direction < 32; direction++) {
+            const angle = direction * Math.PI / 16;
+            candidates.push({ ...label, x: label.x + Math.cos(angle) * ring * step, y: label.y + Math.sin(angle) * ring * step });
+          }
         }
+        // All four exterior shelves are available, including beyond the original frame.
+        for (let i = 0; i <= labels.length; i++) {
+          candidates.push(
+            { ...label, x: left - label.width - gap * 4 - i * step, y: atom.y - label.height / 2 },
+            { ...label, x: right + gap * 4 + i * step, y: atom.y - label.height / 2 },
+            { ...label, x: atom.x - label.width / 2, y: top - label.height - gap * 4 - i * step },
+            { ...label, x: atom.x - label.width / 2, y: bottom + gap * 4 + i * step }
+          );
+        }
+        const clearSlots = candidates.filter(slot => {
+          charge(1 + labels.length + atomBoxes.length + strokes.length);
+          const box = padded(slot);
+          // An enclosed atom cannot reach an exterior slot. Still try slots inside the
+          // molecule before deciding that a crossing is necessary.
+          if (!escape.length && (box.x < molecularBounds.left ||
+              box.y < molecularBounds.top ||
+              box.x + box.width > molecularBounds.right ||
+              box.y + box.height > molecularBounds.bottom)) return false;
+          return validSlot(slot) && !labelBoxes.some((other, i) => labels[i].index !== atom.index && annotationLabelBoxesOverlap(box, other)) &&
+            !atomBoxes.some(other => annotationLabelBoxesOverlap(box, other)) &&
+            !strokes.some(s => segmentIntersectsBox(s.a, s.b, box));
+        }).sort((a, b) => Math.hypot(a.x - label.x, a.y - label.y) - Math.hypot(b.x - label.x, b.y - label.y));
+        for (const slot of clearSlots) {
+          charge(1);
+          // Existing leaders may cross in a degenerate drawing; bonds and text stay hard
+          // obstacles. A previous route must never make an accessible atom look enclosed.
+          points = search(slot, false);
+          if (!points.length) continue;
+          Object.assign(label, slot);
+          break;
+        }
+        if (!points.length) {
+          // Only bond geometry can justify a crossing, independently of prior routes or text.
+          if (escape.length) {
+            points = escape;
+            Object.assign(label, exterior);
+          } else {
+            crossesBonds = true;
+            points = visibleFallback();
+          }
+        }
+        labelBoxes[labels.indexOf(label)] = padded(label);
       }
+    } catch (error) {
+      if (!(error instanceof WorkLimitReached)) throw error;
+      limited = true;
+      placeClearOfLabels(label);
+      points = visibleFallback();
+      crossesBonds = straightCrossesBonds(points[0], points[points.length - 1]);
       labelBoxes[labels.indexOf(label)] = padded(label);
     }
+    totalWork += labelWork;
+    workByIndex.set(atom.index, { work: labelWork, limited });
     // Guard every route, including short or degenerate visibility-graph paths.
     if (points.length < 2 || points.some(p => !Number.isFinite(p.x) || !Number.isFinite(p.y)) ||
         !points.some(p => Math.hypot(p.x - points[0].x, p.y - points[0].y) >= minimumLength)) {
@@ -351,5 +461,11 @@ export function routeAtomAnnotationLeaders(input: {
     for (let i = 1; i < points.length; i++) previous.push({ a: points[i - 1], b: points[i] });
   }
   const routes = new Map(result.map(route => [route.index, route]));
-  return labels.flatMap(label => routes.has(label.index) ? [routes.get(label.index)!] : []);
+  const leaders = labels.flatMap(label => routes.has(label.index) ? [routes.get(label.index)!] : []);
+  return {
+    leaders,
+    work: leaders.map(leader => workByIndex.get(leader.index)!.work),
+    limited: leaders.map(leader => workByIndex.get(leader.index)!.limited),
+    totalWork
+  };
 }

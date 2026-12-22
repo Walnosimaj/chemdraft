@@ -1,4 +1,5 @@
-import { buildPluginSelectionSnapshot } from "./selectionSnapshot";
+import { buildPluginSelectionSnapshot, pluginHandedDrawing, selectedMoleculeSource } from "./selectionSnapshot";
+import { redrawReportStructures, type HandedDrawing } from "./reportStructureGeometry";
 import { computePropertiesForPlugin } from "./pluginProperties";
 import { PluginRequestLimits, PluginStructureToNameRequestSchema } from "@chemdraft/plugin-api";
 import { inspectStructureOffThread } from "../depiction2d/identityClient";
@@ -20,7 +21,7 @@ import { nameStructureForPlugin } from "./pluginStructureNaming";
 import { StructureNamingController } from "./StructureNamingController";
 import { TauriStructureNamingEngine, type StructureNamingEngine } from "./structureNamingEngine";
 import { scopedNamingMolecule, type NamingCanonicalizer } from "./pluginStructureNaming";
-import type { ChemDraftDocument } from "@chemdraft/chem-core";
+import type { ChemDraftDocument, MoleculeObject } from "@chemdraft/chem-core";
 import type {
   AppliedPatchReceipt,
   PluginActiveDocumentChanged,
@@ -30,6 +31,7 @@ import type {
   PluginCommandContext,
   PluginCommandInput,
   PluginOverlayTranscriptEntry,
+  PluginPanelReport,
   PluginNameToStructureResult,
   PluginStructureFromSmilesRequest,
   PluginStructureFromSmilesResult,
@@ -473,6 +475,76 @@ export function createPluginRuntime(options: DesktopPluginRuntimeOptions): Deskt
   }).then(() => {
     nativeIdentityReady = undefined;
   }) : undefined;
+  // The drawing each plugin's latest selection read named, so its linkedFigure report can be drawn on
+  // the positions the user drew (reportStructureGeometry.ts). One pending read per plugin; a report
+  // for a panel that matches it moves that molecule to the panel, one drawing per open panel. A
+  // matching pending read is newer and wins over the panel's own drawing (moving atoms keeps the
+  // fingerprint); a later report for the panel reuses the panel's drawing only while no pending read
+  // matches and its source still matches. References and plain geometry, no history. A panel's
+  // drawing is dropped when it closes; the pending read is dropped when any panel of the plugin
+  // closes while none of its commands is running, when the plugin is unregistered, or when the
+  // molecule's tab closes.
+  interface RememberedDrawing {
+    objectId: string;
+    sourceFingerprint: string;
+    tabId?: string;
+    source?: { molecule: MoleculeObject; structure: string };
+    drawing?: HandedDrawing;
+  }
+  const pendingDrawings = new Map<string, RememberedDrawing[]>();
+  const panelDrawings = new Map<string, Map<string, RememberedDrawing>>();
+  const rememberSelectionDrawings = (pluginId: string, snapshot: PluginSelectionSnapshot,
+    documents: readonly { document: ChemDraftDocument | undefined; tabId?: string }[]) => {
+    const remembered: RememberedDrawing[] = [];
+    for (const entry of snapshot.molecules) {
+      if (entry.structureFormat !== "molfile-v2000") continue;
+      for (const { document, tabId } of documents) {
+        // Only a molecule that still has the fingerprint the snapshot gave it is the one the plugin read.
+        const molecule = document && selectedMoleculeSource(document, entry);
+        if (!molecule) continue;
+        remembered.push({ objectId: entry.objectId, sourceFingerprint: entry.sourceFingerprint, tabId,
+          source: { molecule, structure: entry.structure } });
+        break;
+      }
+    }
+    if (remembered.length > 0) pendingDrawings.set(pluginId, remembered);
+    else pendingDrawings.delete(pluginId);
+  };
+  const forgetPanelDrawing = (pluginId: string, panelId: string) => {
+    const panels = panelDrawings.get(pluginId);
+    panels?.delete(panelId);
+    if (panels?.size === 0) panelDrawings.delete(pluginId);
+  };
+  /** The report on the drawn positions when its source is the panel's or a pending drawing and that is proven. */
+  const withDrawnGeometry = (pluginId: string, panelId: string, report: PluginPanelReport): PluginPanelReport => {
+    try {
+      const source = report.source;
+      if (!source || !report.sections.some(section => section.kind === "linkedFigure" && section.structure)) return report;
+      const matches = (candidate: RememberedDrawing) =>
+        candidate.sourceFingerprint === source.sourceFingerprint && candidate.objectId === source.objectId;
+      const own = panelDrawings.get(pluginId)?.get(panelId);
+      // A matching pending read is newer than the panel's drawing; when it cannot be proven, the
+      // plugin's own picture is shown, never the panel's older drawing.
+      const entry = pendingDrawings.get(pluginId)?.find(matches) ?? (own && matches(own) ? own : undefined);
+      if (!entry) return report;
+      if (entry.source) {
+        entry.drawing = pluginHandedDrawing(entry.source.molecule, entry.source.structure);
+        entry.source = undefined;
+      }
+      const redrawn = entry.drawing && redrawReportStructures(report, entry.drawing);
+      if (!redrawn) return report;
+      if (entry !== own) {
+        // The matched read now belongs to this panel alone.
+        pendingDrawings.delete(pluginId);
+        const panels = panelDrawings.get(pluginId) ?? new Map<string, RememberedDrawing>();
+        panels.set(panelId, entry);
+        panelDrawings.set(pluginId, panels);
+      }
+      return redrawn;
+    } catch {
+      return report;
+    }
+  };
   class DesktopPluginHost extends PluginHost {
     override async invokeCommand<Result = unknown>(commandId: string, invokeOptions?: Parameters<PluginHost["invokeCommand"]>[1]): Promise<Result> {
       return this.withInvocationFrame(() => super.invokeCommand<Result>(commandId, invokeOptions), invokeOptions?.signal);
@@ -522,7 +594,17 @@ export function createPluginRuntime(options: DesktopPluginRuntimeOptions): Deskt
       for (const [token, invocation] of commandInvocations) {
         if (invocation.pluginId === pluginId) { invocation.stop.abort(); commandInvocations.delete(token); }
       }
+      pendingDrawings.delete(pluginId);
+      panelDrawings.delete(pluginId);
       super.unregisterPlugin(pluginId);
+    }
+
+    override notifyPanelClosed(pluginId: string, panelId: string): void {
+      forgetPanelDrawing(pluginId, panelId);
+      // A running command of this plugin may still report about its read (and that report may close
+      // this panel by replacing it in-app); otherwise the read is dropped.
+      if (![...commandInvocations.values()].some(invocation => invocation.pluginId === pluginId)) pendingDrawings.delete(pluginId);
+      super.notifyPanelClosed(pluginId, panelId);
     }
 
     protected override captureCommandContext() {
@@ -570,6 +652,25 @@ export function createPluginRuntime(options: DesktopPluginRuntimeOptions): Deskt
             bound ? pinned && buildPluginSelectionSnapshot(pinned) : options.getSelection?.(), parsed.objectId);
           const manifest = this.listPlugins().find(plugin => plugin.id === pluginId)!;
           return naming.name(manifest, molecule, invocation.stop.signal);
+        };
+      }
+      if (context.selection) {
+        const getSelection = context.selection.getSelection;
+        context.selection.getSelection = async () => {
+          const snapshot = await getSelection();
+          try {
+            const bound = this.commandRequestDocument(pluginId, invocationToken);
+            const activeTabId = options.getActiveDocumentTab?.().id;
+            // A request-bound read is of the bound document instance, in its own tab.
+            rememberSelectionDrawings(pluginId, snapshot, bound ? [{ document: bound.read(), tabId: bound.tabId }] : [
+              { document: options.getActiveDocument(), tabId: activeTabId },
+              ...(document.tabId !== undefined && document.tabId !== activeTabId
+                ? [{ document: options.getDocumentForTab?.(document.tabId), tabId: document.tabId }] : [])
+            ]);
+          } catch {
+            pendingDrawings.delete(pluginId);
+          }
+          return snapshot;
         };
       }
       const proposePatch = context.documents.proposePatch;
@@ -744,7 +845,7 @@ export function createPluginRuntime(options: DesktopPluginRuntimeOptions): Deskt
       return buildPluginTablePatch(spec, document, selection, viewport);
     },
     showPanelReport: (pluginId, panelId, report) => {
-      controller?.showReport(pluginId, panelId, report);
+      controller?.showReport(pluginId, panelId, withDrawnGeometry(pluginId, panelId, report));
     },
     promptText: (plugin, request, signal, context) => prompts.promptText(plugin, request, signal, context?.documentKey),
     requestImage: (plugin, request, signal) => images.requestImage(plugin, request, signal),
@@ -838,6 +939,14 @@ export function createPluginRuntime(options: DesktopPluginRuntimeOptions): Deskt
       return title === undefined ? undefined : { id, title };
     },
     closeProposalDocumentTab(tabId, title) {
+      for (const [pluginId, entries] of pendingDrawings) {
+        const kept = entries.filter(entry => entry.tabId !== tabId);
+        if (kept.length === 0) pendingDrawings.delete(pluginId);
+        else if (kept.length < entries.length) pendingDrawings.set(pluginId, kept);
+      }
+      for (const [pluginId, panels] of panelDrawings) {
+        for (const [panelId, entry] of panels) if (entry.tabId === tabId) forgetPanelDrawing(pluginId, panelId);
+      }
       assistant.closeAllForTab(tabId);
       closedTabTitles.set(tabId, title);
       pruneClosedTabTitles();

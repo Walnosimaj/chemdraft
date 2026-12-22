@@ -1,5 +1,5 @@
 import {
-  isDativeBond, isEngineDocument, moleculeToMolfileV2000,
+  isDativeBond, isEngineDocument, molfileWritableBonds, moleculeToMolfileV2000,
   type ChemDraftDocument, type MoleculeAtom, type MoleculeBond, type MoleculeObject
 } from "@chemdraft/chem-core";
 import { expandNativeMoleculeLabelGroups, nativeSingleHeavyElementLabelValence } from "@chemdraft/document-workflow-core";
@@ -11,6 +11,7 @@ import {
 } from "@chemdraft/plugin-api";
 import { pinSelectionPages, resolveObjectOnPage, type RequestSnapshotBudget } from "@chemdraft/plugin-host";
 import { toSelectionItemsMulti, type NativeMoleculePartSelection } from "../selection/selectionPolicy";
+import { handedDrawingFromMolfile, type HandedDrawing } from "./reportStructureGeometry";
 
 export function pluginSelectionObjectIds(document: ChemDraftDocument, parts: readonly NativeMoleculePartSelection[]): string[] {
   return [...new Set([...document.selection.objectIds, ...liveSelectedAtoms(document, parts).keys()])];
@@ -67,6 +68,33 @@ function connectionPointsFor(molecule: MoleculeObject): PluginFacingStructure["c
   });
 }
 
+/** What a plugin read says when dashed (dative) bonds went into the V2000 molfile as plain single bonds. */
+export const PLUGIN_DATIVE_BONDS_FLATTENED_WARNING = "Dashed (dative) bonds were passed to the plugin as plain single bonds.";
+
+/** The start of the molfile writer's own message about that loss (packages/chem-core molfile.ts). */
+const MOLFILE_DATIVE_LOSS_PREFIX = "V2000 has no coordination bond type:";
+
+/**
+ * The writer's warnings as a plugin read reports them. The writer's message tells the user to export
+ * V3000, but a plugin read exports nothing, so that one message becomes the sentence above, in the
+ * same position. It is decided from the molecule (a dative bond was handed over) together with the
+ * writer's known message start; if the writer's wording ever changes, the sentence is still added
+ * (never missing) and the old message passes through, which the tests catch. When the writer failed
+ * and the stored structure is handed instead (`handed` false), neither is given: no bond was flattened.
+ */
+function pluginReadWarnings(written: readonly string[], dativeBonds: number, handed = true): string[] {
+  if (dativeBonds === 0) return [...written];
+  const out: string[] = [];
+  let replaced = !handed;
+  for (const message of written) {
+    if (!message.startsWith(MOLFILE_DATIVE_LOSS_PREFIX)) { out.push(message); continue; }
+    if (!replaced) out.push(PLUGIN_DATIVE_BONDS_FLATTENED_WARNING);
+    replaced = true;
+  }
+  if (!replaced) out.push(PLUGIN_DATIVE_BONDS_FLATTENED_WARNING);
+  return out;
+}
+
 /**
  * The structure a plugin should analyze for `molecule`.
  *
@@ -86,10 +114,24 @@ export function pluginFacingStructure(
   warnings: string[] = []
 ): PluginFacingStructure {
   if (molecule.atoms && molecule.atoms.length > 0) {
+    // The writer's warnings are collected apart so the one about dative bonds can be reworded for a
+    // plugin read; every other warning is appended unchanged and in order.
+    const written: string[] = [];
+    let dativeBondsHanded = 0;
     try {
       // A valid group label ("OMe", "Ph") is handed over as the atoms it stands for, appended after
       // the drawn atoms, so the plugin predicts for the molecule the drawing means.
       const { molecule: expanded, placeholderAtoms } = expandNativeMoleculeLabelGroups(molecule);
+      dativeBondsHanded = molfileWritableBonds(expanded).filter(isDativeBond).length;
+      const contents = moleculeToMolfileV2000(expanded, {
+        fromDocFrame: true,
+        warnings: written,
+        abbreviations: "rgroup",
+        kekuleBondOrders: nativeBondOrderResolution(expanded.atoms, expanded.bonds).kekuleOrders,
+        spellLabel: nativeSingleHeavyElementLabelValence,
+        placeholderAtoms
+      }).contents;
+      warnings.push(...pluginReadWarnings(written, dativeBondsHanded));
       return {
         structureFormat: "molfile-v2000",
         // Native atoms live in the document (y-down) frame; molfiles are y-up. A condensed label
@@ -100,23 +142,38 @@ export function pluginFacingStructure(
         // and would predict for a molecule the user did not draw, with nothing to tell it
         // otherwise. An R-group is honestly "a group this file does not spell" (AGENTS.md §12 UI:
         // no fake chemistry).
-        structure: moleculeToMolfileV2000(expanded, {
-          fromDocFrame: true,
-          warnings,
-          abbreviations: "rgroup",
-          kekuleBondOrders: nativeBondOrderResolution(expanded.atoms, expanded.bonds).kekuleOrders,
-          spellLabel: nativeSingleHeavyElementLabelValence,
-          placeholderAtoms
-        }).contents,
+        structure: contents,
         connectionPoints: connectionPointsFor(molecule)
       };
     } catch (error) {
+      warnings.push(...pluginReadWarnings(written, dativeBondsHanded, false));
       warnings.push(`Molecule ${molecule.id} could not be written from its graph: ${String(error)}; using its stored structure.`);
       // >999 atoms/bonds or other writer limit: fall back to whatever the object already carries
       // rather than dropping the molecule from the selection.
     }
   }
   return { structureFormat: molecule.structureFormat, structure: molecule.structure, connectionPoints: [] };
+}
+
+/**
+ * The drawing `molecule` was handed to a plugin as, when `structure` is the molfile
+ * {@link pluginFacingStructure} writes for it now: the expanded atoms in handed order with their
+ * page positions (y down) and the written bonds with their dative flags. Undefined when it is not
+ * (the molecule changed, or the plugin got a stored structure string instead). Run only when a
+ * plugin's report needs the drawing back (reportStructureGeometry.ts), never per selection change.
+ */
+export function pluginHandedDrawing(molecule: MoleculeObject, structure: string): HandedDrawing | undefined {
+  const facing = pluginFacingStructure(molecule, []);
+  if (facing.structureFormat !== "molfile-v2000" || facing.structure !== structure) return undefined;
+  const { molecule: expanded } = expandNativeMoleculeLabelGroups(molecule);
+  const index = new Map(expanded.atoms.map((atom, position) => [atom.id, position]));
+  return handedDrawingFromMolfile(
+    structure,
+    expanded.atoms.map(({ id, x, y }) => ({ id, x, y })),
+    molfileWritableBonds(expanded).map(bond => ({
+      from: index.get(bond.fromAtomId)!, to: index.get(bond.toAtomId)!, dative: isDativeBond(bond)
+    }))
+  );
 }
 
 /** Signed orientation, with a relative tolerance for roundoff at collinear points after rotation. */
@@ -297,6 +354,20 @@ export function buildPluginSelectionSnapshot(
   }
 
   return snapshot;
+}
+
+/**
+ * The molecule a selection snapshot entry names, when `document` still holds it under the same
+ * source fingerprint (the key {@link buildPluginSelectionSnapshot} gave it); undefined otherwise.
+ */
+export function selectedMoleculeSource(
+  document: ChemDraftDocument,
+  entry: Pick<PluginSelectedMolecule, "documentId" | "pageId" | "objectId" | "sourceFingerprint">
+): MoleculeObject | undefined {
+  if (entry.pageId === undefined || document.id !== entry.documentId) return undefined;
+  const object = resolveObjectOnPage(document, entry.pageId, entry.objectId)?.object;
+  if (object?.type !== "molecule") return undefined;
+  return moleculeSourceFingerprint(document, entry.pageId, object) === entry.sourceFingerprint ? object : undefined;
 }
 
 /**

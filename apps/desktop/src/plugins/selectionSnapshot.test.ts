@@ -1,5 +1,5 @@
 import {
-  adoptDerivedDocument, applyPatch, createEmptyDocument, deserializeDocument, serializeDocument,
+  adoptDerivedDocument, applyPatch, createEmptyDocument, deserializeDocument, moleculeToMolfileV2000, serializeDocument,
   type ChemDraftDocument, type MoleculeAtom, type MoleculeObject
 } from "@chemdraft/chem-core";
 import * as OCL from "openchemlib";
@@ -9,7 +9,10 @@ import { unresolvableAromaticRing } from "@chemdraft/layout-engine/testing";
 import { createStructureSourceFingerprint } from "@chemdraft/plugin-api";
 import * as pluginApi from "@chemdraft/plugin-api";
 
-import { buildPluginSelectionSnapshot, computeObjectFingerprint, pluginFacingStructure, pluginSelectionObjectIds } from "./selectionSnapshot";
+import {
+  buildPluginSelectionSnapshot, computeObjectFingerprint, pluginFacingStructure, PLUGIN_DATIVE_BONDS_FLATTENED_WARNING, pluginHandedDrawing, pluginSelectionObjectIds,
+  selectedMoleculeSource
+} from "./selectionSnapshot";
 
 // Minimal document shape exercised by buildPluginSelectionSnapshot (id, pages[].id, page.objects,
 // object.type/id/structureFormat/structure, selection.objectIds). Cast to the full type for focus.
@@ -405,6 +408,65 @@ describe("pluginFacingStructure", () => {
     expect(warnings).toEqual([]);
   });
 
+  describe("dative bonds", () => {
+    function dative(count: number): MoleculeObject {
+      const molecule = moleculeWithHydrogen();
+      molecule.atoms = Array.from({ length: count + 1 }, (_, i) => ({ id: `a${i}`, element: "C", x: i * 30, y: 0, formalCharge: 0 }));
+      molecule.bonds = Array.from({ length: count }, (_, i) => ({
+        id: `b${i}`, fromAtomId: `a${i}`, toAtomId: `a${i + 1}`, order: "single" as const, display: { bondStyle: "dashed" as const }
+      }));
+      return molecule;
+    }
+
+    it.each([1, 3])("says %i dative bond(s) became plain single bonds once, without V2000 text", (count) => {
+      const warnings: string[] = [];
+      pluginFacingStructure(dative(count), warnings);
+      expect(warnings).toEqual([PLUGIN_DATIVE_BONDS_FLATTENED_WARNING]);
+      expect(warnings.join(" ")).not.toContain("V2000");
+    });
+
+    it("keeps another warning beside the sentence, in the writer's order", () => {
+      const molecule = dative(2);
+      molecule.bonds.push({ id: "bd", fromAtomId: "a0", toAtomId: "a2", order: "double", display: { bondStyle: "dashed" } });
+      const warnings: string[] = [];
+      pluginFacingStructure(molecule, warnings);
+      expect(warnings).toHaveLength(2);
+      expect(warnings[0]).toContain("Dashed display on a double bond");
+      expect(warnings[1]).toBe(PLUGIN_DATIVE_BONDS_FLATTENED_WARNING);
+    });
+
+    it("gives no such sentence when the writer fails and the stored structure is handed", () => {
+      const molecule = dative(0);
+      molecule.atoms = [
+        { id: "n", element: "N", x: 0, y: 0, formalCharge: 0 }, { id: "pd", element: "Pd", x: 30, y: 0, formalCharge: 0 },
+        ...Array.from({ length: 998 }, (_, i) => ({ id: `c${i}`, element: "C", x: i, y: 40, formalCharge: 0 }))
+      ];
+      molecule.bonds = [{ id: "bnpd", fromAtomId: "n", toAtomId: "pd", order: "single", display: { bondStyle: "dashed" } }];
+      molecule.structureFormat = "smiles";
+      molecule.structure = "N->[Pd]";
+      const warnings: string[] = [];
+      expect(pluginFacingStructure(molecule, warnings)).toEqual({ structureFormat: "smiles", structure: "N->[Pd]", connectionPoints: [] });
+      expect(warnings).not.toContain(PLUGIN_DATIVE_BONDS_FLATTENED_WARNING);
+      expect(warnings.join(" ")).not.toContain("plain single");
+      expect(warnings).toEqual([expect.stringContaining("V2000 supports at most 999 atoms and 999 bonds")]);
+    });
+
+    it("gives no such sentence without a dative bond", () => {
+      const warnings: string[] = [];
+      pluginFacingStructure(moleculeWithHydrogen(), warnings);
+      expect(warnings).not.toContain(PLUGIN_DATIVE_BONDS_FLATTENED_WARNING);
+      expect(warnings).toEqual([]);
+    });
+
+    it("leaves a real molfile export with the writer's own message", () => {
+      const warnings: string[] = [];
+      moleculeToMolfileV2000(dative(1), { fromDocFrame: true, warnings, kekuleBondOrders: new Map() });
+      expect(warnings).toEqual([
+        "V2000 has no coordination bond type: 1 dative (dashed) bond written as plain single. Export V3000 to preserve it."
+      ]);
+    });
+  });
+
   it("passes through the existing structure when there is no atom graph (e.g. a SMILES import)", () => {
     expect(pluginFacingStructure({ structureFormat: "smiles", structure: "c1ccccc1", atoms: [] } as never)).toEqual({
       structureFormat: "smiles",
@@ -725,5 +787,50 @@ describe("computeObjectFingerprint", () => {
     });
     expect(buildPluginSelectionSnapshot(document).molecules[0]!.sourceFingerprint).toBe(expected);
     expect(computeObjectFingerprint(document, "m1")).toBe(expected);
+  });
+});
+
+describe("the drawing a plugin was handed", () => {
+  it("names the snapshot's molecule only while it keeps the snapshot's fingerprint", () => {
+    const document = engineDocumentWith();
+    const [entry] = buildPluginSelectionSnapshot(document).molecules;
+    const molecule = document.pages[0]!.objects[0] as MoleculeObject;
+    expect(selectedMoleculeSource(document, entry!)).toBe(molecule);
+    const moved = applyPatch(document, { op: "updateObject", objectId: molecule.id, changes: {
+      atoms: molecule.atoms.map(atom => ({ ...atom, x: atom.x + 10 })) } });
+    // A move keeps the fingerprint, so the moved molecule is still the one named.
+    expect(selectedMoleculeSource(moved, entry!)).toBe(moved.pages[0]!.objects[0]);
+    const edited = applyPatch(document, { op: "updateObject", objectId: molecule.id, changes: {
+      atoms: molecule.atoms.map(atom => atom.element === "H" ? { ...atom, element: "D" } : atom) } });
+    expect(selectedMoleculeSource(edited, entry!)).toBeUndefined();
+    expect(selectedMoleculeSource({ ...document, id: "other" }, entry!)).toBeUndefined();
+    expect(selectedMoleculeSource(document, { ...entry!, pageId: "elsewhere" })).toBeUndefined();
+    expect(selectedMoleculeSource(document, { ...entry!, pageId: undefined })).toBeUndefined();
+  });
+
+  it("reads back the handed atoms, bonds and dative flags, only for the molfile it wrote", () => {
+    const molecule = {
+      ...moleculeWithHydrogen(),
+      atoms: [
+        { id: "fe", element: "Fe", x: 0, y: 0, formalCharge: 2 },
+        { id: "n", element: "N", x: 20, y: 10, formalCharge: 0, isotope: 15 },
+        { id: "h", element: "H", x: 30, y: 25, formalCharge: 0 }
+      ],
+      bonds: [
+        { id: "b1", fromAtomId: "n", toAtomId: "fe", order: "single", display: { bondStyle: "dashed" } },
+        { id: "b2", fromAtomId: "n", toAtomId: "h", order: "single" }
+      ]
+    } as MoleculeObject;
+    const { structure } = pluginFacingStructure(molecule);
+    expect(pluginHandedDrawing(molecule, structure)).toEqual({
+      atoms: [
+        { id: "fe", symbol: "Fe", charge: 2, radical: 0, x: 0, y: 0 },
+        { id: "n", symbol: "N", isotope: 15, charge: 0, radical: 0, x: 20, y: 10 },
+        { id: "h", symbol: "H", charge: 0, radical: 0, x: 30, y: 25 }
+      ],
+      bonds: [{ from: 1, to: 0, order: 1, dative: true }, { from: 1, to: 2, order: 1, dative: false }]
+    });
+    expect(pluginHandedDrawing({ ...molecule, atoms: molecule.atoms.map(atom => ({ ...atom, y: atom.y + 1 })) }, structure)).toBeUndefined();
+    expect(pluginHandedDrawing({ ...molecule, atoms: [] }, structure)).toBeUndefined();
   });
 });
