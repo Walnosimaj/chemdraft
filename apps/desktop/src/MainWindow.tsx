@@ -580,6 +580,7 @@ import {
   applyNativeMoleculeBondOrderTarget,
   applyNativeMoleculeBondOrderValueTarget,
   nativeBondCanBeMadePlain,
+  nativeBondEditStatus,
   applyNativeMoleculeDeleteTarget,
   nativeAtomHasExplicitLabel,
   applyNativeMoleculePartDeleteTargets,
@@ -5670,7 +5671,7 @@ export function MainWindow({
     setHoveredNativeAtom(undefined);
     assignHoveredNativeDeleteTarget(undefined);
     setFreeformNativeBond(undefined);
-    setStatus(madePlain ? "Made bond plain" : "Changed bond order");
+    setStatus(nativeBondEditStatus(selectedDocument, nextDocument, madePlain ? "Made bond plain" : "Changed bond order"));
   }, [assignHoveredNativeDeleteTarget, commitDocumentChange]);
 
   const setHoveredNativeBondOrder = useCallback((order: NativeBondOrderValue) => {
@@ -5716,7 +5717,7 @@ export function MainWindow({
     setHoveredNativeAtom(undefined);
     assignHoveredNativeDeleteTarget(undefined);
     setFreeformNativeBond(undefined);
-    setStatus(madePlain ? "Made bond plain" : `Set hovered bond to ${order}`);
+    setStatus(nativeBondEditStatus(selectedDocument, nextDocument, madePlain ? "Made bond plain" : `Set hovered bond to ${order}`));
   }, [assignHoveredNativeDeleteTarget, commitDocumentChange, selectedNativeMoleculePart]);
 
   const setHoveredNativeBondDisplayStyle = useCallback((bondStyle: NativeBondDisplayStyle) => {
@@ -5752,11 +5753,11 @@ export function MainWindow({
     setHoveredNativeAtom(undefined);
     assignHoveredNativeDeleteTarget(undefined);
     setFreeformNativeBond(undefined);
-    setStatus(reverses
+    setStatus(nativeBondEditStatus(selectedDocument, nextDocument, reverses
       ? `Reversed hovered ${bondStyle} bond: its narrow end moved to the other atom`
       : bondStyle === "dashed"
         ? "Set hovered bond to dashed (dative): no covalent valence on either atom"
-        : `Set hovered bond display to ${bondStyle}`);
+        : `Set hovered bond display to ${bondStyle}`));
   }, [assignHoveredNativeDeleteTarget, commitDocumentChange, selectedNativeMoleculePart]);
 
   const setHoveredNativeAtomElement = useCallback((element: NativeHotkeyElement) => {
@@ -18722,13 +18723,13 @@ export function MainWindow({
     setHoveredNativeAtom(undefined);
     setFreeformNativeBond(undefined);
     setNativeDoubleBondSidePreview(undefined);
-    setStatus(nextDocument === currentDocument
+    setStatus(nativeBondEditStatus(currentDocument, nextDocument, nextDocument === currentDocument
       ? `${nativeBondToolStatusLabel(bondStyle)} already applied`
       : reverses
         ? `Reversed ${nativeBondToolStatusLabel(bondStyle)}: its narrow end moved to the other atom`
         : bondStyle === "dashed"
         ? "Set bond to dashed (dative): no covalent valence on either atom"
-        : `Applied ${nativeBondToolStatusLabel(bondStyle)} style`);
+        : `Applied ${nativeBondToolStatusLabel(bondStyle)} style`));
   }, [commitDocumentChange]);
 
   const applyChargeDocumentAtPoint = useCallback((spec: NativeElectronMarkSpec, point: ClientPoint) => {
@@ -23184,7 +23185,8 @@ export function MainWindow({
       setHoveredNativeAtom(undefined);
       assignHoveredNativeDeleteTarget(undefined);
       setFreeformNativeBond(undefined);
-      setStatus(activeNativeBondStereo ? "Set double bond to E/Z unspecified" : `Set bond to ${activeNativeBondOrder}`);
+      setStatus(nativeBondEditStatus(selectedDocument, nextDocument,
+        activeNativeBondStereo ? "Set double bond to E/Z unspecified" : `Set bond to ${activeNativeBondOrder}`));
       return;
     }
 
@@ -24112,7 +24114,15 @@ export function MainWindow({
     if (object?.type === "molecule" && selectMoleculePartThroughTransformHandle(object, event)) {
       return;
     }
-    if (object && documentObjectSupportsArtTransform(object, directElectronMarkEditing) && isTransformHandleSecondPress(objectId, `resize-${corner}`, event)) {
+    // The page captures the pointer on this press, so the browser never sends the dblclick to the
+    // handle: the second press itself must open the entry. Molecules qualify only whole (a part
+    // selection keeps dragging, see openObjectResizeInput).
+    const secondPressOpensEntry = object !== undefined && (
+      object.type === "molecule"
+        ? isNativeMoleculeGraph(object) && isWholeNativeMoleculeSelected(currentDocument, objectId, selectedNativeMoleculePart)
+        : documentObjectSupportsArtTransform(object, directElectronMarkEditing)
+    );
+    if (secondPressOpensEntry && isTransformHandleSecondPress(objectId, `resize-${corner}`, event)) {
       openObjectResizeInput(objectId, corner);
       return;
     }
@@ -26002,7 +26012,9 @@ export function MainWindow({
             if (overlay) {
               canvas.focus({ preventScroll: true });
             } else if (primaryPress
-              && (globalThis.document.activeElement === globalThis.document.body || globalThis.document.activeElement === globalThis.document.documentElement)
+              && (globalThis.document.activeElement === globalThis.document.body || globalThis.document.activeElement === globalThis.document.documentElement
+                // A tab-strip button (+, a tab, a close button) is not a control being edited, however it got focus.
+                || globalThis.document.activeElement?.closest(".document-tab-strip") != null)
               && !canvasFocusCompositionRef.current.active && !canvasFocusCompositionRef.current.recentKey
               && !isEditableTarget(event.target) && !isBlockedByModalDialog(event.target)) {
               // Page tools cancel default focus. Restore it only when no control owns it.

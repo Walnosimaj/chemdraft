@@ -5935,14 +5935,14 @@ describe("Phase 4 document workflow", () => {
     expect(moleculeById(raised, ligand.id).bonds.find((bond) => bond.id === covalent.id)).toMatchObject({ order: "double" });
     expect(nativeMoleculeInvalidAtomStates(moleculeById(raised, ligand.id))).toEqual([]);
 
-    // The dative bond itself stays single: dashed is the dative style and dative means single —
-    // the dashed tool refuses a double bond for the same reason. (It used to be raisable to a
-    // "dashed double" that drew as dative and exported as a covalent double.)
+    // An explicit ordinary-order request also converts a bond to a metal, dropping its dative style.
     const dativeRaised = applyNativeMoleculeBondOrderValueTarget(complex, {
       objectId: ligand.id, kind: "bond", bondId: dative.id, fromAtomId: dative.fromAtomId, toAtomId: dative.toAtomId,
       terminalAtomId: dative.toAtomId, distanceToPointer: 0
     }, "double");
-    expect(dativeRaised).toBe(complex);
+    expect(moleculeById(dativeRaised, ligand.id).bonds.find(bond => bond.id === dative.id))
+      .toMatchObject({ order: "double" });
+    expect(moleculeById(dativeRaised, ligand.id).bonds.find(bond => bond.id === dative.id)?.display?.bondStyle).toBeUndefined();
   });
 
   it("lands a bond-order change that invalidates an endpoint, including a suppressed warning", () => {

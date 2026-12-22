@@ -47,14 +47,112 @@ export function cleanUpMoleculeSelection2d(
   if (!movable.size) return molecule;
 
   const source = stereoPerceptionMolfile(molecule);
-  const depiction = engines.relayout(source, {
+  const screen = (layout: PastedStructureDepiction) => {
+    if (layout.atoms.length !== molecule.atoms.length || layout.atoms.some(atom =>
+      !Number.isFinite(atom.x) || !Number.isFinite(atom.y))) throw new Error(INCOMPLETE_LAYOUT);
+    return layout.atoms.map(atom => ({ x: atom.x, y: -atom.y }));
+  };
+  const returned = screen(engines.relayout(source, {
     fixedAtomIndices: molecule.atoms.flatMap((_, i) => movable.has(i) ? [] : [i])
-  });
-  if (depiction.atoms.length !== molecule.atoms.length || depiction.atoms.some(atom =>
-    !Number.isFinite(atom.x) || !Number.isFinite(atom.y))) {
-    throw new Error("Clean Up Selection refused: the layout engine returned incomplete coordinates.");
+  }));
+  // The unconstrained template is mirror-independent: fetch it once, only if a check needs it.
+  let idealBoundary: Point[] | undefined;
+  const ideal = () => (idealBoundary ??= screen(engines.relayout(source, { fixedAtomIndices: [] })));
+  const finish = (generated: readonly Point[], points: Point[]) =>
+    finishSelectionCleanup(molecule, movable, adjacency, edges, generated, points, source, engines, ideal);
+  // A refusal that another image of the same layout might pass: geometry or stereo, never an
+  // incomplete engine result or an unexpected failure.
+  const retryable = (error: unknown) => error instanceof Error &&
+    error.message.startsWith("Clean Up Selection") && error.message !== INCOMPLETE_LAYOUT;
+
+  // The layout exactly as the engine returned it comes first; if accepted, it is final.
+  const placedReturned = placeSelectedFragments(molecule, movable, adjacency, edges, returned);
+  let firstRefusal: unknown;
+  try {
+    return finish(returned, [...placedReturned]);
+  } catch (error) {
+    if (!retryable(error)) throw error;
+    firstRefusal = error;
   }
-  const generated = depiction.atoms.map(atom => ({ x: atom.x, y: -atom.y }));
+
+  // The engine may return a connected component as the mirror image of the drawing; rotation
+  // and scale cannot undo that, so a re-laid ring can fold back over the fixed ring. Reflecting
+  // a component's generated coordinates is safe: every check runs again on the final coordinates.
+  const mirrored = returned.map(point => ({ x: -point.x, y: point.y }));
+  const placedMirrored = placeSelectedFragments(molecule, movable, adjacency, edges, mirrored);
+  const component = molecule.atoms.map(() => -1);
+  for (let seed = 0; seed < component.length; seed++) {
+    for (const stack = component[seed] === -1 ? [seed] : []; stack.length;) {
+      const atom = stack.pop()!;
+      if (component[atom] === -1) { component[atom] = seed; stack.push(...adjacency[atom]!); }
+    }
+  }
+  const ids = [...new Set([...movable].map(i => component[i]!))];
+  // Each component prefers the image whose fixed atoms fit the drawing better. One or two fixed
+  // atoms, or a straight line of them, fit both equally: then prefer the image whose re-laid atoms
+  // stay nearest the drawing. The fit only orders the candidates; none is excluded by it.
+  const preference = ids.map(id => {
+    const fixed = molecule.atoms.flatMap((_, i) => component[i] === id && !movable.has(i) ? [i] : []);
+    const gain = similarityFit(fixed, mirrored, molecule.atoms) - similarityFit(fixed, returned, molecule.atoms);
+    if (Math.abs(gain) > 1e-9) return { mirror: gain > 0, loss: Math.abs(gain) };
+    const members = [...movable].filter(i => component[i] === id);
+    return { mirror: displacement(members, placedMirrored, molecule.atoms) <
+      displacement(members, placedReturned, molecule.atoms), loss: 0 };
+  });
+  const disagreements = (mask: readonly boolean[]) => mask.filter((m, k) => m !== preference[k]!.mirror).length;
+  const loss = (mask: readonly boolean[]) =>
+    mask.reduce((sum, m, k) => sum + (m !== preference[k]!.mirror ? preference[k]!.loss : 0), 0);
+  // Up to four components: every combination (at most 15 more layouts). Beyond that, the
+  // preferred combination and those differing from it in one component. Never more than 16.
+  const masks = ids.length <= 4
+    ? Array.from({ length: 2 ** ids.length }, (_, bits) => ids.map((_, k) => (bits >> k & 1) === 1))
+    : [preference.map(p => p.mirror), ...ids.map((_, j) => preference.map((p, k) => p.mirror !== (k === j)))];
+  const candidates = masks.filter(mask => mask.some(Boolean))
+    .sort((a, b) => disagreements(a) - disagreements(b) || loss(a) - loss(b)).slice(0, 16);
+  for (const mask of candidates) {
+    const mirrorAtom = (i: number) => mask[ids.indexOf(component[i]!)] === true;
+    try {
+      return finish(returned.map((point, i) => mirrorAtom(i) ? mirrored[i]! : point),
+        placedReturned.map((point, i) => mirrorAtom(i) ? placedMirrored[i]! : point));
+    } catch (error) {
+      if (!retryable(error)) throw error;
+    }
+  }
+  throw firstRefusal;
+}
+
+const INCOMPLETE_LAYOUT = "Clean Up Selection refused: the layout engine returned incomplete coordinates.";
+
+type Point = { x: number; y: number };
+
+/** Best rotation-and-scale agreement (0..1) of `from` onto `to` over `indices`, after centring. */
+function similarityFit(indices: readonly number[], from: readonly Point[], to: readonly Point[]): number {
+  if (indices.length < 2) return 0;
+  const centre = (coords: readonly Point[]) => ({
+    x: indices.reduce((sum, i) => sum + coords[i]!.x, 0) / indices.length,
+    y: indices.reduce((sum, i) => sum + coords[i]!.y, 0) / indices.length
+  });
+  const a = centre(from), b = centre(to);
+  let dot = 0, cross = 0, fromNorm = 0, toNorm = 0;
+  for (const i of indices) {
+    const ex = from[i]!.x - a.x, ey = from[i]!.y - a.y, dx = to[i]!.x - b.x, dy = to[i]!.y - b.y;
+    dot += ex * dx + ey * dy;
+    cross += ex * dy - ey * dx;
+    fromNorm += ex * ex + ey * ey;
+    toNorm += dx * dx + dy * dy;
+  }
+  return fromNorm > 1e-12 && toNorm > 1e-12 ? Math.hypot(dot, cross) / Math.sqrt(fromNorm * toNorm) : 0;
+}
+
+function displacement(indices: readonly number[], points: readonly Point[], drawn: readonly Point[]): number {
+  return indices.reduce((sum, i) => sum + (points[i]!.x - drawn[i]!.x) ** 2 + (points[i]!.y - drawn[i]!.y) ** 2, 0);
+}
+
+/** Fit each connected selected fragment, scaled to the standard bond length, onto the drawing. */
+function placeSelectedFragments(
+  molecule: MoleculeObject, movable: ReadonlySet<number>, adjacency: readonly (readonly number[])[],
+  edges: readonly (readonly [number, number])[], generated: readonly Point[]
+): Point[] {
   const target = nativeDrawingStyleFromObjectStyle(molecule.style).bondLengthPx;
   const points = molecule.atoms.map(atom => ({ x: atom.x, y: atom.y }));
   const remaining = new Set(movable);
@@ -76,7 +174,7 @@ export function cleanUpMoleculeSelection2d(
       generated[a]!.y - generated[b]!.y)).filter(length => length > 1e-8).sort((a, b) => a - b);
     if (!lengths.length) throw new Error("Clean Up Selection refused: the selected bonds have no usable layout.");
     const scale = target / lengths[Math.floor(lengths.length / 2)]!;
-    const centre = (indices: readonly number[], coords: readonly { x: number; y: number }[]) => ({
+    const centre = (indices: readonly number[], coords: readonly Point[]) => ({
       x: indices.reduce((sum, i) => sum + coords[i]!.x, 0) / indices.length,
       y: indices.reduce((sum, i) => sum + coords[i]!.y, 0) / indices.length
     });
@@ -114,7 +212,16 @@ export function cleanUpMoleculeSelection2d(
     }
     for (const i of members) placed.add(i);
   }
+  return points;
+}
 
+/** Project, check and commit one placed candidate. Refuses rather than relaxing any fixed atom. */
+function finishSelectionCleanup(
+  molecule: MoleculeObject, movable: ReadonlySet<number>, adjacency: readonly (readonly number[])[],
+  edges: readonly (readonly [number, number])[], generated: readonly Point[], points: Point[],
+  source: string, engines: ConstrainedCleanupEngines, ideal: () => readonly Point[]
+): MoleculeObject {
+  const target = nativeDrawingStyleFromObjectStyle(molecule.style).bondLengthPx;
   // Several fixed attachments may not admit an ideal template. Project affected bond lengths
   // onto the fixed boundary without ever writing to a fixed point. Refuse incompatible anchors
   // instead of relaxing them, stretching attachment bonds, or changing the rest of the molecule.
@@ -140,12 +247,11 @@ export function cleanUpMoleculeSelection2d(
   // Length projection alone could straighten a zigzag to span incompatible fixed ends.
   // Keep the inventor's chemical/ring angles (within five degrees) rather than calling that
   // a tidy layout. The engine owns the angle choice; this does not re-decide hybridisation.
-  const angleAt = (coords: readonly { x: number; y: number }[], centre: number, a: number, b: number) => {
+  const angleAt = (coords: readonly Point[], centre: number, a: number, b: number) => {
     const ax = coords[a]!.x - coords[centre]!.x, ay = coords[a]!.y - coords[centre]!.y;
     const bx = coords[b]!.x - coords[centre]!.x, by = coords[b]!.y - coords[centre]!.y;
     return Math.atan2(Math.abs(ax * by - ay * bx), ax * bx + ay * by);
   };
-  let idealBoundary: typeof generated | undefined;
   for (let i = 0; i < adjacency.length; i++) {
     const neighbours = adjacency[i]!;
     // High-coordinate fixed centres retain their established coordination drawing. For the
@@ -157,17 +263,9 @@ export function cleanUpMoleculeSelection2d(
         if (!movable.has(i) && !movable.has(neighbours[a]!) && !movable.has(neighbours[b]!)) continue;
         // The marked inventor may preserve an already distorted angle between fixed atoms.
         // Judge the fixed centre against an unconstrained template, never that distortion.
-        if (!movable.has(i) && !idealBoundary) {
-          const ideal = engines.relayout(source, { fixedAtomIndices: [] });
-          if (ideal.atoms.length !== molecule.atoms.length || ideal.atoms.some(atom =>
-            !Number.isFinite(atom.x) || !Number.isFinite(atom.y))) {
-            throw new Error("Clean Up Selection refused: the layout engine returned incomplete coordinates.");
-          }
-          idealBoundary = ideal.atoms.map(atom => ({ x: atom.x, y: -atom.y }));
-        }
         const tolerance = movable.has(i) ? Math.PI / 36 : Math.PI / 180;
         if (Math.abs(angleAt(points, i, neighbours[a]!, neighbours[b]!) -
-          angleAt(movable.has(i) ? generated : idealBoundary!, i, neighbours[a]!, neighbours[b]!)) > tolerance) {
+          angleAt(movable.has(i) ? generated : ideal(), i, neighbours[a]!, neighbours[b]!)) > tolerance) {
           throw new Error("Clean Up Selection refused: standard bond angles cannot be reached while keeping the unselected atoms fixed.");
         }
       }

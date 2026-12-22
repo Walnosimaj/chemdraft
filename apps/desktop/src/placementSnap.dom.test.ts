@@ -127,7 +127,7 @@ describe.each(["macos", "windows"] as const)("placement pointer handlers on %s",
     await undoOnce(before);
   });
 
-  it("refuses a dashed (dative) bond click like order cycling and does not call it unchanged", async () => {
+  it("changes a dashed bond to double with a formula notice and one Undo", async () => {
     await mount("tool.doubleBond", insertNativeSingleBondMolecule(createPhase4Document("Dative"), { x: 240, y: 240 }, { bondStyle: "dashed" }));
     const before = molecules(current());
     const molecule = before[0];
@@ -135,9 +135,12 @@ describe.each(["macos", "windows"] as const)("placement pointer handlers on %s",
     const wrapper = container.querySelector<HTMLElement>(`[data-object-id="${molecule.id}"]`)!;
     await pointer("pointerdown", midpoint, wrapper);
     await pointer("pointerup", midpoint, wrapper);
-    expect(molecules(current())).toEqual(before);
-    expect(container.querySelector('[data-can-undo="true"]')).toBeNull();
-    expect(status()).toMatch(/dashed \(dative\) bond stays single/);
+    expect(molecules(current())[0].bonds[0]).toMatchObject({ order: "double" });
+    expect(molecules(current())[0].bonds[0].display?.bondStyle).toBeUndefined();
+    expect(molecules(current())[0].atoms).toEqual(molecule.atoms);
+    expect(status()).toContain("The formula changed from C2H8 to C2H4 because a dashed bond doesn't count toward valence.");
+    expect(container.querySelector('[data-can-undo="true"]')).not.toBeNull();
+    await undoOnce(before);
   });
 
   // Triple, not double: a Double Bond tool click on a plain double now cycles its second stroke

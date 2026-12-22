@@ -76,15 +76,26 @@ describe("making a stereo single bond plain", () => {
     expect(applyNativeMoleculeBondOrderValueTarget(plain, target, "single")).toBe(plain);
   });
 
-  it.each(["bold", "dashed"] as const)("keeps %s on an explicit single request", bondStyle => {
-    const document = applySingleBondToolAtPoint(createPhase4Document(), { x: 220, y: 220 }, { bondStyle });
+  it("keeps bold on an explicit single request", () => {
+    const document = applySingleBondToolAtPoint(createPhase4Document(), { x: 220, y: 220 }, { bondStyle: "bold" });
     const molecule = getSelectedMolecule(document)!;
     const bond = molecule.bonds[0]!;
     const target: NativeBondOrderTarget = { ...bond, kind: "bond", objectId: molecule.id, bondId: bond.id, distanceToPointer: 0 };
     expect(applyNativeMoleculeBondOrderValueTarget(document, target, "single")).toBe(document);
     const clicked = applyNativeMoleculeBondOrderTarget(document, target);
-    if (bondStyle === "dashed") expect(clicked).toBe(document); // Dative bonds stay single.
-    else expect(getSelectedMolecule(clicked)!.bonds[0]).toMatchObject({ order: "double", display: { bondStyle } });
+    expect(getSelectedMolecule(clicked)!.bonds[0]).toMatchObject({ order: "double", display: { bondStyle: "bold" } });
+  });
+
+  it("clears dashed on an explicit single request before ordinary order cycling", () => {
+    const document = applySingleBondToolAtPoint(createPhase4Document(), { x: 220, y: 220 }, { bondStyle: "dashed" });
+    const molecule = getSelectedMolecule(document)!;
+    const bond = molecule.bonds[0]!;
+    const target: NativeBondOrderTarget = { ...bond, kind: "bond", objectId: molecule.id, bondId: bond.id, distanceToPointer: 0 };
+    const plain = applyNativeMoleculeBondOrderValueTarget(document, target, "single");
+    expect(getSelectedMolecule(plain)!.bonds[0]).toMatchObject({ order: "single" });
+    expect(getSelectedMolecule(plain)!.bonds[0]!.display?.bondStyle).toBeUndefined();
+    expect(getSelectedMolecule(applyNativeMoleculeBondOrderTarget(plain, target))!.bonds[0])
+      .toMatchObject({ order: "double" });
   });
 
   it("keeps plain single → double → triple → single cycling", () => {
@@ -205,15 +216,16 @@ describe("wavy bond tool", () => {
     expect(perceive).not.toHaveBeenCalled();
   });
 
-  it.each(["wedge", "hashed", "wavy", "bold"] as const)("converts %s to double with the correct document style and no MOL stereo", bondStyle => {
+  it.each(["wedge", "hashed", "wavy", "bold"] as const)("converts %s to double, keeping only a line style, with no MOL stereo", bondStyle => {
     const doc = applySingleBondToolAtPoint(createPhase4Document(), { x: 220, y: 220 }, { bondStyle });
     const mol = getSelectedMolecule(doc)!;
     const bond = mol.bonds[0]!;
     const target: NativeBondOrderTarget = { ...bond, kind: "bond", objectId: mol.id, bondId: bond.id, distanceToPointer: 0 };
     const doubled = getSelectedMolecule(applyNativeMoleculeBondOrderValueTarget(doc, target, "double"))!;
     expect(doubled.bonds[0]!.order).toBe("double");
-    if (bondStyle === "wavy") expect(doubled.bonds[0]!.display).not.toHaveProperty("bondStyle");
-    else expect(doubled.bonds[0]!.display?.bondStyle).toBe(bondStyle);
+    // Wedge, hashed and wavy mark a single bond's stereocentre and are dropped; bold is a line style and stays.
+    if (bondStyle === "bold") expect(doubled.bonds[0]!.display?.bondStyle).toBe("bold");
+    else expect(doubled.bonds[0]!.display).not.toHaveProperty("bondStyle");
     const options = { kekuleBondOrders: new Map<string, number>() };
     const v2000 = moleculeToMolfileV2000(doubled, options).contents.split("\n");
     expect(v2000[4 + doubled.atoms.length]!.slice(6, 12)).toBe("  2  0");

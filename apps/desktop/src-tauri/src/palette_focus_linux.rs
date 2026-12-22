@@ -67,6 +67,15 @@ pub(crate) fn install<R: Runtime>(window: &WebviewWindow<R>) -> Result<(), Strin
                 .gtk_pointer(&label, now(), wall_time(), timestamp);
             publish_click(&app, &label, event);
         } else {
+            let dialog = crate::dialog_windows::is_dialog_label(&label)
+                .then(|| owner.upgrade())
+                .flatten();
+            if let Some(native) = dialog {
+                let timestamp = gesture
+                    .last_event(gesture.current_sequence().as_ref())
+                    .map_or(0, |event| event.time());
+                take_dialog_click_focus(&native, &label, timestamp);
+            }
             end(&app, "", End::Outside, None, 0);
         }
     });
@@ -126,6 +135,7 @@ extern "C" {
     fn gdk_x11_display_get_xdisplay(display: *mut gdk::ffi::GdkDisplay) -> *mut c_void;
     fn gdk_x11_display_error_trap_push(display: *mut gdk::ffi::GdkDisplay);
     fn gdk_x11_display_error_trap_pop(display: *mut gdk::ffi::GdkDisplay) -> c_int;
+    fn gdk_x11_window_set_user_time(window: *mut gdk::ffi::GdkWindow, timestamp: u32);
 }
 #[link(name = "X11")]
 extern "C" {
@@ -397,7 +407,10 @@ fn x11_focus_holder(native: &gtk::ApplicationWindow) -> (state::FocusHolder, Str
 /// the window the compositor last activated (its own no-focus window when there is none), and
 /// it ignores `_NET_ACTIVE_WINDOW`. Under Weston only a pointer press that the compositor itself
 /// sees can focus the palette. The returned text records what happened, for the diagnostic.
-fn take_x11_click_focus(native: &gtk::ApplicationWindow, timestamp: u32) -> String {
+///
+/// Dialogs use it too (`take_dialog_click_focus`, and `dialog_focus_linux.rs` with the user time
+/// recorded when the dialog was asked for).
+pub(crate) fn take_x11_click_focus(native: &gtk::ApplicationWindow, timestamp: u32) -> String {
     const REVERT_TO_PARENT: c_int = 2;
 
     let Some(window) = native.window() else {
@@ -431,6 +444,50 @@ fn take_x11_click_focus(native: &gtk::ApplicationWindow, timestamp: u32) -> Stri
     };
     display.flush();
     format!("sent:window=0x{xid:x},time={time},x-error={error}")
+}
+
+/// A press in a dialog that the window manager made active while X input focus stayed on the
+/// document (KWin on XWayland, when the dialog was mapped before it accepted focus). Being the
+/// active window already, the dialog gets nothing more from KWin for the click, so its keys went
+/// on to the document. Take X focus with the press's own timestamp, as a palette field does. Never
+/// on native Wayland, and nothing when the dialog already holds the keyboard. The press is the
+/// user's own request for this dialog, so it needs no check that ChemDraft is in front.
+fn take_dialog_click_focus(native: &gtk::ApplicationWindow, label: &str, timestamp: u32) {
+    let x11 = native.display().backend().is_x11();
+    let Some(time) = crate::dialog_windows::x11_dialog_focus_time(
+        x11,
+        native.is_visible(),
+        native.has_toplevel_focus(),
+        true,
+        timestamp,
+    ) else {
+        return;
+    };
+    native.set_accept_focus(true);
+    let sent = take_x11_click_focus(native, time);
+    crate::palette_focus_acquire_log(format_args!(
+        "linux-dialog-focus label={label} trigger=click xsetinputfocus={sent}"
+    ));
+}
+
+/// Map a hidden X11 window again without the window manager activating it. GDK refreshes a
+/// window's `_NET_WM_USER_TIME` to the latest user time when it maps the window again, once the
+/// window has had a nonzero one, and KWin then activates a reshown panel: the document's title
+/// greys although the keyboard stays with it (`set_focusable(false)` before the map). A first map
+/// carries 0, which EWMH reads as "do not activate"; writing 0 before the map makes the reshow
+/// the same, and GDK leaves a zero user time alone when it maps. Nothing on native Wayland. A
+/// later click or field acquisition sets a real time again.
+pub(crate) fn map_without_activation(native: &gtk::ApplicationWindow) {
+    let Some(window) = native.window() else {
+        return;
+    };
+    if !window.display().backend().is_x11() {
+        return;
+    }
+    let window_ptr: *mut gdk::ffi::GdkWindow = window.to_glib_none().0;
+    // SAFETY: GTK's main thread, on an X11 display (checked above) and a realized toplevel that
+    // outlives the call; GDK only writes one property on it.
+    unsafe { gdk_x11_window_set_user_time(window_ptr, 0) };
 }
 
 /// Which X window holds the keyboard now, next to this palette's own, for the diagnostic.
