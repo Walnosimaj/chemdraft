@@ -1,4 +1,5 @@
 import { Resvg } from "@resvg/resvg-js";
+import { rasterFontOptions } from "./rasterFonts";
 
 import {
   applyPatches,
@@ -1062,11 +1063,15 @@ export function svgToPng(svg: string, width: number, style: FigureStyle = "fit",
   if (style === "document") {
     if (!Number.isFinite(dpi) || dpi < DocumentStyleScale.minDpi || dpi > DocumentStyleScale.maxDpi) throw new Error("DPI must be between 72 and 1200.");
     // resvg resolves pt at its configured DPI; no fitTo transform is applied.
-    return new Resvg(svg, { dpi }).render().asPng();
+    const font = rasterFontOptions(svg);
+    return new Resvg(svg, { dpi, ...(font ? { font } : {}) }).render().asPng();
   }
   const pngWidth = validateRasterWidth(width, "PNG width");
+  // A stand-in for Arial where it is missing (rasterFonts.ts); undefined keeps the defaults.
+  const font = rasterFontOptions(svg);
   return new Resvg(svg, {
-    fitTo: { mode: "width", value: Math.round(pngWidth) }
+    fitTo: { mode: "width", value: Math.round(pngWidth) },
+    ...(font ? { font } : {})
   }).render().asPng();
 }
 
