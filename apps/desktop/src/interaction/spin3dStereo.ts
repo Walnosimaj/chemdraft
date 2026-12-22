@@ -110,13 +110,7 @@ export function serializeSpin3dStoredMolfile(
     placeholderAtoms.set(atomId, `the live structure reads it as the ${meaning ?? `"${label}"`} group, not the element ${label}`);
   }
   const stored = asAtom.size === 0 ? molecule : { ...molecule, atoms: molecule.atoms.map(atom => asAtom.get(atom.id) ?? atom) };
-  if (omitted) {
-    const ends = `the dashed bond between "${omitted.label}" and ${atomName(molecule, omitted.partnerAtomId)}`;
-    const left = "is left out of the stored copy, which lists them as separate fragments so both keep their hydrogens. " +
-      "The drawing keeps the bond.";
-    warnings?.push(write === moleculeToMolfileV2000
-      ? `V2000 has no coordination bond type: ${ends} ${left}` : `T${ends.slice(1)} ${left}`);
-  }
+  if (omitted) warnings?.push(omittedDativeContactStorageWarning(molecule, omitted));
   return write(omitted ? withoutBond(stored, omitted.bondId) : stored, {
     fromDocFrame: true,
     warnings,
@@ -124,6 +118,14 @@ export function serializeSpin3dStoredMolfile(
     placeholderAtoms,
     kekuleBondOrders: nativeBondOrderResolution(stored.atoms, stored.bonds).kekuleOrders
   }).contents;
+}
+
+export function omittedDativeContactStorageWarning(molecule: MoleculeObject, contact: SupportedDativeContact): string {
+  const ends = `the dashed bond between "${contact.label}" and ${atomName(molecule, contact.partnerAtomId)}`;
+  const left = "is left out of the stored copy, which lists them as separate fragments so both keep their hydrogens. " +
+    "The drawing keeps the bond.";
+  return molecule.atoms.length <= 999 && molecule.bonds.length <= 999
+    ? `V2000 has no coordination bond type: ${ends} ${left}` : `T${ends.slice(1)} ${left}`;
 }
 
 function withoutBond(molecule: MoleculeObject, bondId: string): MoleculeObject {
@@ -603,16 +605,11 @@ export class Spin3dStereoReference {
     return this.checkDoubleBondGeometry(projectedPoints(coords, view), undefined, undefined, this.source.atoms.length);
   }
 
-  checkProjectedDoubleBond(coords: ArrayLike<number>, view: ViewMatrix, bondId: string): string | undefined {
-    return this.checkDoubleBondGeometry(projectedPoints(coords, view), undefined, undefined, this.source.atoms.length, bondId);
-  }
-
   private checkDoubleBondGeometry(
-    point: (index: number) => Vec3, minSine = 1e-6, markBorderline?: () => void, atomCount = Infinity,
-    onlyBondId?: string
+    point: (index: number) => Vec3, minSine = 1e-6, markBorderline?: () => void, atomCount = Infinity
   ): string | undefined {
     for (const bond of this.geometry.bonds) {
-      if (!bond.sign || (onlyBondId !== undefined && bond.id !== onlyBondId)) continue;
+      if (!bond.sign) continue;
       if ([...bond.ends, ...bond.substituents.flat()].some(index => index >= atomCount)) continue;
       if (!bond.ligands) return this.doubleBondChange(bond, "lost");
       const [a, b] = bond.ends;

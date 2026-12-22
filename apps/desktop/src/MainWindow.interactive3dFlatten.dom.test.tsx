@@ -452,8 +452,11 @@ describe("Interactive 3D flatten against the release natives' goldens", () => {
       for (const frame of replay.frames) expect(Object.keys(frame.coords3dByAtomId).sort()).toEqual([...ids].sort());
 
       await command("edit.undo");
-      expect(status()).toBe("Undid Flatten Spin 3D");
+      expect(status()).toBe("Undid Flatten Interactive 3D");
       expect(snapshot().pages[0].objects).toEqual(beforeFlatten);
+      await command("edit.redo");
+      expect(status()).toBe("Redid Flatten Interactive 3D");
+      expect(snapshot().pages[0].objects).toEqual(afterFlatten);
       console.log(`${platform}/${transcript}: flatten consumed ${consumed!.goldenRequestId} (${consumed!.reason ?? consumed!.eventType}); ` +
         `rejected ${rejected().map(frame => `${frame.goldenRequestId} ${frame.reason}`).join(", ") || "none"}`);
     }, 60_000);

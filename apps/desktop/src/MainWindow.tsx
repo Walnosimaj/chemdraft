@@ -514,6 +514,7 @@ import {
 import {
   interactive3dPhaseLabel,
   interactive3dSessionStatus,
+  spin3dFlattenHistoryLabel,
   spin3dViewCanceledStatus,
   spin3dViewClosedByEditStatus,
   type Interactive3dPhase
@@ -1074,11 +1075,11 @@ import {
   type Quaternion,
   type Vec3
 } from "./interaction/rotation3d";
-import { bondDepthWeights, initialViewQuaternion, medianBondLength3d, projectSpin, orientedOverlayScale, overlayScale, spinJoinedBondFragments, type ScreenPlacement } from "./interaction/spinOverlay";
+import { bondDepthWeights, drawingFittedViewQuaternion, medianBondLength3d, projectSpin, orientedOverlayScale, overlayScale, spinJoinedBondFragments, spinOverlayRotateBox, type ScreenPlacement } from "./interaction/spinOverlay";
 import { applySpinFragmentArrangement, computeSpinFragmentArrangement, type SpinFragmentArrangement } from "./interaction/spinFragmentPlacement";
 import { getConformerWorkerClient } from "./conformerClient";
 import { buildSpin3dFlattenStereoOptions } from "./spin3dFlattenStereoPolicy";
-import { hasSpin3dStereoCandidates, Spin3dStereoReference } from "./interaction/spin3dStereo";
+import { hasSpin3dStereoCandidates, omittedDativeContactStorageWarning, Spin3dStereoReference } from "./interaction/spin3dStereo";
 import { outOfPageEntryRefusal, outOfPageTurnRefusal, pictureTiltChangeRefusal } from "./interaction/pictureTurn";
 import { loadRdkitWithAppLoader } from "./plugins/rdkitAppLoader";
 import {
@@ -6349,6 +6350,8 @@ export function MainWindow({
     let state = spin3dStateRef.current;
     if (!state) return;
     const objectId = state.objectId;
+    const historyLabel = spin3dFlattenHistoryLabel(
+      interactive3dArmRef.current?.objectId === objectId || interactive3dWorkspaceRef.current?.objectId === objectId);
     // Capture the session token: the stereo perception below is async, and a cancel-and-restart on
     // the same molecule during that await must not let this stale continuation commit old coords.
     const sessionGeneration = spin3dSessionGenerationRef.current;
@@ -6480,14 +6483,16 @@ export function MainWindow({
     const stereoNote = unrepresentableStereoKinds
       ? ` — note: ${unrepresentableStereoKinds.join(" & ")} stereochemistry isn't captured by the flat drawing (kept in the 3D model; lost on export or a structural edit)`
       : "";
+    const omittedDashedBondNote = stereoReference.omittedContact
+      ? ` — ${omittedDativeContactStorageWarning(flattenTarget, stereoReference.omittedContact)}` : "";
     try {
-      commitDocumentChangeWithPageFit(committedDocument, "Flatten Spin 3D", () => {
+      commitDocumentChangeWithPageFit(committedDocument, historyLabel, () => {
         const flattened = findDocumentObject(documentRef.current, objectId);
         if (flattened?.type === "molecule") {
           spin3dModelCacheRef.current.set(objectId, { signature: conformerGraphSignature(flattened), coords3d, quat, engine });
         }
         if (spin3dSessionGenerationRef.current === sessionGeneration) applySpin(undefined);
-        setStatus(baseStatus + stereoNote);
+        setStatus(baseStatus + stereoNote + omittedDashedBondNote);
       }, present => {
         try {
           assertSpin3dDocumentIdentity(sourceDocument, present, stereoReference);
@@ -6908,7 +6913,8 @@ export function MainWindow({
         return;
       }
       const embeddedCoords = conformer.mapping.coords3dByOriginalAtom;
-      const openingOrientation = initialViewQuaternion(embeddedCoords);
+      const drawnPoints = molecule.atoms.map(atom => ({ x: atom.x, y: atom.y }));
+      const openingOrientation = drawingFittedViewQuaternion(embeddedCoords, drawnPoints);
       const { bondPairs, atomLabels, atomLabelStyles, atoms, placement } = spinPlacementFor(molecule, embeddedCoords);
       const fragmentArrangement = computeSpinFragmentArrangement(molecule.atoms, embeddedCoords, bondPairs, openingOrientation);
       const coords3d = fragmentArrangement ? applySpinFragmentArrangement(embeddedCoords, fragmentArrangement, placement.scale) : embeddedCoords;
@@ -6920,8 +6926,7 @@ export function MainWindow({
       }
       applySpin({
         objectId,
-        // Open at a readable angle (principal plane toward the viewer + gentle tilt),
-        // not the engine's arbitrary — often edge-on — embedding orientation.
+        // A fresh conformer opens fitted to the atom order and orientation of the drawing.
         quat: openingOrientation,
         coords3d,
         bondPairs,
@@ -7225,11 +7230,13 @@ export function MainWindow({
       sendInteractive3dDragCommandRef.current("beginDrag", hit.atomId);
       return;
     }
-    const insideBox = spinOverlayInsideRotateArea(event, documentRef.current.pages[0], state.selectionBox, pageX, pageY);
+    const projection = projectSpin(state.previewCoords3d ?? state.coords3d, state.bondPairs, state.quat, state.placement);
+    const rotateBox = spinOverlayRotateBox(state.selectionBox, projection.atoms.map(atom => ({ x: atom.sx, y: atom.sy })));
+    const insideBox = spinOverlayInsideRotateArea(event, documentRef.current.pages[0], rotateBox, pageX, pageY);
     if (!insideBox) {
-      // Click outside the selection box commits the current orientation. A queued
+      // Click outside the rotate area commits the current orientation. A queued
       // click waits for this asynchronous flatten before replaying another gesture.
-      logEngine3dDiagnostic(`press ${event.pointerId} at ${pageX.toFixed(1)}, ${pageY.toFixed(1)}: flatten (outside the selection box)`);
+      logEngine3dDiagnostic(`press ${event.pointerId} at ${pageX.toFixed(1)}, ${pageY.toFixed(1)}: flatten (outside the rotate area)`);
       return commitSpinFlatten();
     }
     // Inside the box: grab to rotate. Capture is best-effort.
