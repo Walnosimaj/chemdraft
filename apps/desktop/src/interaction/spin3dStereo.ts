@@ -4,6 +4,7 @@ import { nativeBondOrderResolution, nativeElementFromAtomLabel } from "@chemdraf
 import { bondedElementLabelMeaning } from "@chemdraft/template-library";
 import type { RdkitJsMol, RdkitMinimalModule } from "@chemdraft/rdkit-adapter";
 import { parity, stereoGraph, stereoNeighbors } from "../chemistry3d/stereo";
+import { overfilledSpelledLabelFlattenRefusal } from "./overfilledSpelledLabels";
 import { projectPoint, type Vec3 } from "./rotation3d";
 
 type Sign = -1 | 0 | 1;
@@ -140,6 +141,8 @@ export class Spin3dStereoReference {
   readonly specifiedDoubleBondIds: ReadonlySet<string>;
 
   constructor(private readonly rdkit: RdkitMinimalModule, readonly source: MoleculeObject) {
+    const overfilledRefusal = overfilledSpelledLabelFlattenRefusal(source);
+    if (overfilledRefusal) throw new Error(overfilledRefusal);
     // Written from the atoms, never read from `source.structure`: a document saved by 1.2.4 holds a
     // "*" molfile for a typed label, a later one the spelled storage molfile, and both must check alike.
     const { molecule, expansions, options, molfile } = spin3dExportGraph(source);
@@ -404,11 +407,16 @@ export class Spin3dStereoReference {
     return this.checkDoubleBondGeometry(projectedPoints(coords, view), undefined, undefined, this.source.atoms.length);
   }
 
+  checkProjectedDoubleBond(coords: ArrayLike<number>, view: ViewMatrix, bondId: string): string | undefined {
+    return this.checkDoubleBondGeometry(projectedPoints(coords, view), undefined, undefined, this.source.atoms.length, bondId);
+  }
+
   private checkDoubleBondGeometry(
-    point: (index: number) => Vec3, minSine = 1e-6, markBorderline?: () => void, atomCount = Infinity
+    point: (index: number) => Vec3, minSine = 1e-6, markBorderline?: () => void, atomCount = Infinity,
+    onlyBondId?: string
   ): string | undefined {
     for (const bond of this.geometry.bonds) {
-      if (!bond.sign) continue;
+      if (!bond.sign || (onlyBondId !== undefined && bond.id !== onlyBondId)) continue;
       if ([...bond.ends, ...bond.substituents.flat()].some(index => index >= atomCount)) continue;
       if (!bond.ligands) return this.doubleBondChange(bond, "lost");
       const [a, b] = bond.ends;

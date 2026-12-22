@@ -48,3 +48,9 @@ export function spin3dViewClosedByEditStatus(interactive3d: boolean, drawingChan
   const view = interactive3d ? "Interactive 3D" : "Spin 3D";
   return drawingChanged ? `${view} closed without flattening: the drawing changed` : `${view} closed without flattening.`;
 }
+
+/** Ledger interactive3d-flatten-undo-label: MainWindow passes whether this overlay is Interactive 3D
+ * when it records the flatten, so Undo names the view the user actually used. */
+export function spin3dFlattenHistoryLabel(interactive3d: boolean): "Flatten Interactive 3D" | "Flatten Spin 3D" {
+  return interactive3d ? "Flatten Interactive 3D" : "Flatten Spin 3D";
+}

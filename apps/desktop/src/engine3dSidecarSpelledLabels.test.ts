@@ -193,6 +193,7 @@ describe("Interactive 3D sends the molfile Spin 3D sends", () => {
     expect(input.atomIdByMolfileIndex).toEqual(drawn.atoms.map(a => a.id));
     expect(warnings).toEqual([expect.stringContaining(message)]);
     expect(warnings[0]).toContain("written as a dummy atom (*)");
+    expect(warnings[0]).toContain("Flatten remains blocked until the label is fixed.");
     expect(warnings.join(" ")).not.toMatch(/RDKit|unavailable|OpenChemLib/i);
     // Spin 3D writes the very same text.
     expect(serializeEngine3dMolfile(drawn)).toBe(input.molfile);
@@ -213,7 +214,8 @@ describe("Interactive 3D sends the molfile Spin 3D sends", () => {
     expect(molfileAtomRows(molfile).map(row => row.symbol)).toEqual(["C", "C", "*"]);
     expect(await rdkitReads(molfile)).toBe(true);
     expect(warnings).toEqual(['Atom label "CH3" puts 4 bonds on C (1 to other atoms + 3 H) and carries 1 radical, more than a neutral C ' +
-      "can hold; written as a dummy atom (*), so the 3D engine places it without its hydrogens. Fix the label or its charge to model it."]);
+      "can hold; written as a dummy atom (*), so the 3D engine places it without its hydrogens. Fix the label or its charge to model it. " +
+      "Flatten remains blocked until the label is fixed."]);
     // Two radicals: still one bond to another atom.
     const two: string[] = [];
     serializeEngine3dMolfile(ethaneWith("NH2", { markRadicals: 2 }), two);
@@ -283,7 +285,8 @@ describe("Interactive 3D sends the molfile Spin 3D sends", () => {
     expect(await rdkitReads(serializeSpin3dStoredMolfile(drawn))).toBe(false);
     expect(molfileAtomRows(molfile).map(row => row.symbol)).toEqual(["C", "C", "*"]);
     expect(warnings).toContain('Atom label "NH3" puts 4 bonds on N (1 dative bond + 3 H), more than a neutral N can hold once the ' +
-      "3D engine's molfile writes its dative bond as single; written as a dummy atom (*), so the 3D engine places it without its hydrogens.");
+      "3D engine's molfile writes its dative bond as single; written as a dummy atom (*), so the 3D engine places it without its hydrogens. " +
+      "Flatten remains blocked until the label is fixed.");
     // The canvas does not flag a dative NH3, so the warning gives no "fix the label" advice; the writer's dative note stays.
     expect(warnings.join(" ")).not.toContain("Fix the label");
     expect(warnings).toContainEqual(expect.stringContaining("V2000 has no coordination bond type"));
@@ -298,7 +301,8 @@ describe("Interactive 3D sends the molfile Spin 3D sends", () => {
     expect(await rdkitReads(serializeSpin3dStoredMolfile(drawn))).toBe(false);
     expect(molfileAtomRows(molfile).map(row => row.symbol)).toEqual(["C", "B", "*"]);
     expect(warnings).toContain('Atom label "NH3" puts 4 bonds on N (1 dative bond + 3 H), more than a neutral N can hold once the ' +
-      "3D engine's molfile writes its dative bond as single; written as a dummy atom (*), so the 3D engine places it without its hydrogens.");
+      "3D engine's molfile writes its dative bond as single; written as a dummy atom (*), so the 3D engine places it without its hydrogens. " +
+      "Flatten remains blocked until the label is fixed.");
     expect(createEngine3dSessionInputFromMolecule(drawn).molfile).toBe(molfile);
     await rdkitEmbeds(molfile, drawn.atoms.length);
   });

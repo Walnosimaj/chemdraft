@@ -26,7 +26,7 @@ vi.setConfig({ testTimeout: 60_000 });
 beforeAll(() => installNodeRdkitModuleLoader());
 afterAll(() => resetRdkitForTesting());
 
-const REFUSAL = "RDKit couldn't verify the drawing's stereochemistry.";
+const REFUSAL = 'atom label "NH3" has 1 dative bond and 3 hydrogens on N, more than N allows once its dative bond is written as a single bond. Fix the label or its charge, then flatten.';
 
 function atom(id: string, element: string, x: number, y: number, typed = false): MoleculeAtom {
   return { id, element, x, y, formalCharge: 0, ...(typed ? { labelLiteral: true } : {}) } as MoleculeAtom;

@@ -5,13 +5,15 @@ import { quatFromAxisAngle, quatIdentity, quatToViewMatrix, type Vec3 } from "./
 import {
   bondDepthWeights,
   conformerCentroid,
+  drawingFittedViewQuaternion,
   initialViewQuaternion,
   medianBondLength2d,
   medianBondLength3d,
   orientedOverlayScale,
   overlayScale,
   projectSpin,
-  spinJoinedBondFragments
+  spinJoinedBondFragments,
+  spinOverlayRotateBox
 } from "./spinOverlay";
 
 const Z: Vec3 = [0, 0, 1];
@@ -138,6 +140,122 @@ describe("spinOverlay — projection", () => {
     // +x rotates to +y (math) → screen y goes UP (smaller). x returns to center.
     expect(proj.atoms[1].sx).toBeCloseTo(100, 6);
     expect(proj.atoms[1].sy).toBeCloseTo(200 - 1 * 10, 6);
+  });
+});
+
+describe("spinOverlayRotateBox", () => {
+  it("joins the drawn box and the atoms as currently shown without mutating either input", () => {
+    const selectionBox = { x: 10, y: 20, width: 30, height: 40 };
+    const points = [{ x: -5, y: 25 }, { x: 70, y: 90 }, { x: 20, y: 30 }];
+    const before = structuredClone({ selectionBox, points });
+    expect(spinOverlayRotateBox(selectionBox, points)).toEqual({ x: -5, y: 20, width: 75, height: 70 });
+    expect({ selectionBox, points }).toEqual(before);
+  });
+
+  it("returns a copy of the drawn box for an empty atom list", () => {
+    const selectionBox = { x: 10, y: 20, width: 30, height: 40 };
+    const joined = spinOverlayRotateBox(selectionBox, []);
+    expect(joined).toEqual(selectionBox);
+    expect(joined).not.toBe(selectionBox);
+  });
+});
+
+describe("drawingFittedViewQuaternion", () => {
+  const coords = [0, 0, 0.1, 1.4, 0.1, -0.05, 2.1, 1.1, 0.1, 0.4, 1.8, -0.1, -0.6, 0.8, 0.15];
+  const bonds: [number, number][] = [[0, 1], [1, 2], [0, 3], [0, 4]];
+  const knownView = quatFromAxisAngle([0.3, 0.8, 0.5], 0.9);
+
+  function drawing(mirror = false) {
+    return projectSpin(coords, bonds, knownView, { centerX: 300, centerY: 200, scale: 22 }).atoms.map(atom => ({
+      x: 300 + (mirror ? -(atom.sx - 300) : atom.sx - 300),
+      y: atom.sy
+    }));
+  }
+
+  function expectScaledFit(
+    source: number[], bondPairs: [number, number][], drawn: { x: number; y: number }[], expectedScale: number
+  ) {
+    const fitted = drawingFittedViewQuaternion(source, drawn);
+    const matrix = quatToViewMatrix(fitted);
+    const determinant = matrix[0] * (matrix[5] * matrix[10] - matrix[6] * matrix[9]) -
+      matrix[1] * (matrix[4] * matrix[10] - matrix[6] * matrix[8]) +
+      matrix[2] * (matrix[4] * matrix[9] - matrix[5] * matrix[8]);
+    expect(determinant).toBeCloseTo(1, 9);
+    const projected = projectSpin(source, bondPairs, fitted, { centerX: 0, centerY: 0, scale: 1 }).atoms;
+    const drawnCenter = drawn.reduce((center, point) => ({
+      x: center.x + point.x / drawn.length, y: center.y + point.y / drawn.length
+    }), { x: 0, y: 0 });
+    const centered = drawn.map(point => ({ x: point.x - drawnCenter.x, y: point.y - drawnCenter.y }));
+    let projectedEnergy = 0;
+    let correlation = 0;
+    projected.forEach((atom, index) => {
+      projectedEnergy += atom.sx ** 2 + atom.sy ** 2;
+      correlation += atom.sx * centered[index].x + atom.sy * centered[index].y;
+    });
+    const scale = correlation / projectedEnergy;
+    expect(scale).toBeGreaterThan(0);
+    expect(scale).toBeCloseTo(expectedScale, 4);
+    projected.forEach((atom, index) => {
+      expect(Math.hypot(scale * atom.sx - centered[index].x, scale * atom.sy - centered[index].y)).toBeLessThan(2e-5);
+    });
+  }
+
+  function expectFitted(drawn: { x: number; y: number }[]) {
+    expectScaledFit(coords, bonds, drawn, 22);
+  }
+
+  it("fits the drawn projection with a proper rotation", () => expectFitted(drawing()));
+  it("shows the other face for an x-mirrored drawing, still with a proper rotation", () => expectFitted(drawing(true)));
+
+  it("fits a 60-degree tilt and 20-pixel scale instead of choosing the face-on view", () => {
+    const planar = [1, 0, 0, 0, 1, 0, -1, 0, 0, 0, -1, 0];
+    const tilted = quatFromAxisAngle([1, 0, 0], Math.PI / 3);
+    const drawn = projectSpin(planar, [], tilted, { centerX: 0, centerY: 0, scale: 20 }).atoms.map(atom => ({
+      x: atom.sx, y: atom.sy
+    }));
+    [[20, 0], [0, -10], [-20, 0], [0, 10]].forEach(([x, y], index) => {
+      expect(drawn[index].x).toBeCloseTo(x, 12);
+      expect(drawn[index].y).toBeCloseTo(y, 12);
+    });
+    expectScaledFit(planar, [], drawn, 20);
+  });
+
+  it.each([
+    { name: "branched conformer, oblique view", source: coords, view: knownView, scale: 22 },
+    { name: "branched conformer, reverse view", source: coords, view: quatFromAxisAngle([0.2, -0.7, 0.4], -1.3), scale: 17 },
+    {
+      name: "asymmetric planar conformer, face on",
+      source: [0, 0, 0, 1.4, 0, 0, 2.1, 1.1, 0, 0.4, 1.8, 0, -0.6, 0.8, 0],
+      view: quatIdentity(), scale: 20
+    },
+    {
+      name: "asymmetric planar conformer, rolled",
+      source: [0, 0, 0, 1.4, 0, 0, 2.1, 1.1, 0, 0.4, 1.8, 0, -0.6, 0.8, 0],
+      view: quatFromAxisAngle(Z, Math.PI / 4), scale: 13
+    },
+    {
+      name: "asymmetric planar conformer, tilted",
+      source: [0, 0, 0, 1.4, 0, 0, 2.1, 1.1, 0, 0.4, 1.8, 0, -0.6, 0.8, 0],
+      view: quatFromAxisAngle([1, 0, 0], Math.PI / 3), scale: 20
+    },
+    {
+      name: "second nonplanar conformer, turned",
+      source: [0, 0, 0.3, 1.2, 0.2, -0.4, 1.8, 1.4, 0.2, -0.2, 1.7, -0.3, -1.1, 0.4, 0.6, 0.7, -1.2, 0.1],
+      view: quatFromAxisAngle([0.8, 0.1, -0.5], 2.2), scale: 9
+    }
+  ])("fits $name with a positive scale and no 180-degree flip", ({ source, view, scale }) => {
+    const drawn = projectSpin(source, [], view, { centerX: 120, centerY: -40, scale }).atoms.map(atom => ({
+      x: atom.sx, y: atom.sy
+    }));
+    expectScaledFit(source, [], drawn, scale);
+  });
+
+  it("falls back to the existing opening view for collinear atoms", () => {
+    const line = [0, 0, 0, 1, 0, 0, 2, 0, 0];
+    const points = [{ x: 0, y: 0 }, { x: 20, y: 20 }, { x: 40, y: 40 }];
+    expect(drawingFittedViewQuaternion(line, points)).toEqual(initialViewQuaternion(line));
+    expect(drawingFittedViewQuaternion([0, 0, 0, 1, 0, 0], [{ x: 0, y: 0 }, { x: 1, y: 0 }]))
+      .toEqual(initialViewQuaternion([0, 0, 0, 1, 0, 0]));
   });
 });
 

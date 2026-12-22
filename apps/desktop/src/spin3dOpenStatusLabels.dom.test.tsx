@@ -555,7 +555,7 @@ describe("Spin 3D's opening status names only labels that stand for a larger gro
     expect(embedded.embed.status).toBe("ok");
     expect(embedded.engine.name).toBe("rdkit-wasm");
     // Loud refusal, never a silent fallback: the status says so, the view stays open, the document is untouched.
-    expect(status()).toBe("Cannot flatten this view: RDKit couldn't verify the drawing's stereochemistry.");
+    expect(status()).toBe('Cannot flatten this view: atom label "NH3" has 1 dative bond and 3 hydrogens on N, more than N allows once its dative bond is written as a single bond. Fix the label or its charge, then flatten.');
     expect(overlay()).toBeTruthy();
     expect(flattened).toEqual(before);
     await expectSameChemistry(before, flattened, smiles);
@@ -587,12 +587,12 @@ describe("Spin 3D's opening status names only labels that stand for a larger gro
     expect(before.bonds.filter(bond => bond.order === "double")).toHaveLength(1);
     // The reference's own reading is the one RDKit refuses (V2000: the NH3's valence is 4).
     const rdkit = await ensureRdkit();
-    expect(() => new Spin3dStereoReference(rdkit, before)).toThrow("RDKit couldn't verify the drawing's stereochemistry.");
+    expect(() => new Spin3dStereoReference(rdkit, before)).toThrow('atom label "NH3" has 1 dative bond and 3 hydrogens on N, more than N allows once its dative bond is written as a single bond. Fix the label or its charge, then flatten.');
 
     await mount(drawn);
     await vi.waitFor(() => expect(conformer.prefetched).toHaveLength(1), { timeout: 3_000 });
     await command("structure.spin3d");
-    await vi.waitFor(() => expect(status()).toContain("Spin 3D couldn't verify stereochemistry: RDKit couldn't verify the drawing's stereochemistry."),
+    await vi.waitFor(() => expect(status()).toContain('Spin 3D couldn\'t verify stereochemistry: atom label "NH3" has 1 dative bond and 3 hydrogens on N, more than N allows once its dative bond is written as a single bond. Fix the label or its charge, then flatten.'),
       { timeout: 10_000 });
     expect(overlay()).toBeNull();
     expect(conformer.requested).toHaveLength(0);
