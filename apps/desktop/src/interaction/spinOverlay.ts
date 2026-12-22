@@ -75,8 +75,11 @@ function clamp(value: number, lo: number, hi: number): number {
 /**
  * Symmetric 3×3 eigen-decomposition via cyclic Jacobi rotations. Returns eigenvalues
  * and their (column) eigenvectors. Used only for the small covariance matrix below.
+ * Exported for tests only. Each step applies A' = Jᵀ A J with J = [[c, s], [-s, c]] in the (p, q)
+ * plane, which zeroes a'_pq for θ = ½·atan2(−2a_pq, a_pp − a_qq) (same convention as
+ * `jacobiEigenSymmetric4`).
  */
-function jacobiEigen3(input: readonly (readonly number[])[]): { values: number[]; vectors: Vec3[] } {
+export function jacobiEigen3(input: readonly (readonly number[])[]): { values: number[]; vectors: Vec3[] } {
   const m = input.map((row) => row.slice());
   const v = [
     [1, 0, 0],
@@ -98,7 +101,7 @@ function jacobiEigen3(input: readonly (readonly number[])[]): { values: number[]
       q = 2;
     }
     if (max < 1e-12) break;
-    const phi = 0.5 * Math.atan2(2 * m[p][q], m[p][p] - m[q][q]);
+    const phi = 0.5 * Math.atan2(-2 * m[p][q], m[p][p] - m[q][q]);
     const c = Math.cos(phi);
     const s = Math.sin(phi);
     for (let k = 0; k < 3; k += 1) {
