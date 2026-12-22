@@ -24107,7 +24107,15 @@ export function MainWindow({
     if (object?.type === "molecule" && selectMoleculePartThroughTransformHandle(object, event)) {
       return;
     }
-    if (object && documentObjectSupportsArtTransform(object, directElectronMarkEditing) && isTransformHandleSecondPress(objectId, `resize-${corner}`, event)) {
+    // The page captures the pointer on this press, so the browser never sends the dblclick to the
+    // handle: the second press itself must open the entry. Molecules qualify only whole (a part
+    // selection keeps dragging, see openObjectResizeInput).
+    const secondPressOpensEntry = object !== undefined && (
+      object.type === "molecule"
+        ? isNativeMoleculeGraph(object) && isWholeNativeMoleculeSelected(currentDocument, objectId, selectedNativeMoleculePart)
+        : documentObjectSupportsArtTransform(object, directElectronMarkEditing)
+    );
+    if (secondPressOpensEntry && isTransformHandleSecondPress(objectId, `resize-${corner}`, event)) {
       openObjectResizeInput(objectId, corner);
       return;
     }
