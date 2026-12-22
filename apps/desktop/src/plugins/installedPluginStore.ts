@@ -63,42 +63,81 @@ export type InstalledPluginCatalogStatus = "absent" | "loaded" | "unreadable";
 export interface InstalledPluginCatalog {
   status: InstalledPluginCatalogStatus;
   records: readonly InstalledPluginRecord[];
+  /** Why the list could not be trusted. Present only when `status` is `unreadable`. */
+  reason?: string;
 }
 
 export async function readInstalledPluginCatalog(fs: PluginStagingFs): Promise<InstalledPluginCatalog> {
   let raw: string | undefined;
   try {
+    // The port returns `undefined` only when the read itself failed with a not-found error (never
+    // from an `exists()` check, which is false on any metadata error). Every other failure throws and
+    // is "unreadable", never "absent": absent would let the next save rewrite the list without every
+    // plugin it could not see.
     raw = await fs.readTextFile(INSTALLED_PLUGINS_RECORD_FILE);
-  } catch {
+  } catch (cause: unknown) {
     // No app-data dir, an unreadable file, a denied scope: startup must survive all of it.
-    return { status: "unreadable", records: [] };
+    return unreadable([], `the file could not be read (${messageOf(cause)})`);
   }
   if (raw === undefined) {
     return { status: "absent", records: [] };
   }
   if (raw.length === 0) {
     // A zero-byte file is a torn write, not an empty catalog.
-    return { status: "unreadable", records: [] };
+    return unreadable([], "the file is empty");
   }
 
+  let parsed: unknown;
   try {
-    const parsed: unknown = JSON.parse(raw);
-    if (parsed === null || typeof parsed !== "object") {
-      return { status: "unreadable", records: [] };
-    }
-    const { version, plugins } = parsed as Partial<RecordsDocument>;
-    if (version !== RECORDS_VERSION || !Array.isArray(plugins)) {
-      return { status: "unreadable", records: [] };
-    }
-    const records = plugins.filter(isInstalledPluginRecord);
-    // Dropping even one record loses the only pointer to that plugin's files.
-    return { status: records.length === plugins.length ? "loaded" : "unreadable", records };
-  } catch {
-    return { status: "unreadable", records: [] };
+    parsed = JSON.parse(raw);
+  } catch (cause: unknown) {
+    return unreadable([], `the file is not valid JSON (${messageOf(cause)})`);
+  }
+  if (parsed === null || typeof parsed !== "object") {
+    return unreadable([], "the file does not hold a list of installed plugins");
+  }
+  const { version, plugins } = parsed as Partial<RecordsDocument>;
+  if (version !== RECORDS_VERSION) {
+    return unreadable([], `the file has version ${JSON.stringify(version)}, expected ${RECORDS_VERSION}`);
+  }
+  if (!Array.isArray(plugins)) {
+    return unreadable([], "the file has no plugins list");
+  }
+  const records = plugins.filter(isInstalledPluginRecord);
+  // Dropping even one record loses the only pointer to that plugin's files.
+  if (records.length !== plugins.length) {
+    return unreadable(records, `${plugins.length - records.length} of ${plugins.length} entries are malformed`);
+  }
+  return { status: "loaded", records };
+}
+
+function unreadable(records: readonly InstalledPluginRecord[], reason: string): InstalledPluginCatalog {
+  return { status: "unreadable", records, reason };
+}
+
+function messageOf(cause: unknown): string {
+  return cause instanceof Error ? cause.message : String(cause);
+}
+
+/**
+ * Thrown by every writer when the installed-plugin list exists but cannot be trusted. Writers read the
+ * list strictly before they change anything, and never again afterwards, so nothing has been written
+ * or torn down when it is thrown: the list, the staged files and the runtime are exactly as they were.
+ */
+export class InstalledPluginCatalogUnreadableError extends Error {
+  readonly reason: string;
+
+  constructor(reason: string) {
+    super(`Cannot read the installed-plugin list: ${reason}; nothing was changed.`);
+    this.name = "InstalledPluginCatalogUnreadableError";
+    this.reason = reason;
   }
 }
 
-/** Read the install records. Never throws: a broken file is treated as "nothing installed". */
+/**
+ * Read the install records for display. Never throws: a broken file is treated as "nothing installed".
+ * Never use this to decide what to write back; use {@link readInstalledPluginRecordsForWrite}.
+ */
 export async function loadInstalledPluginRecords(fs: PluginStagingFs): Promise<readonly InstalledPluginRecord[]> {
   return (await readInstalledPluginCatalog(fs)).records;
 }
@@ -123,40 +162,83 @@ export async function saveInstalledPluginRecords(
  *
  * `loadInstalledPluginRecords` is deliberately lossy so startup survives a broken file, but a writer
  * that reads a partial list and saves it has just deleted every record it could not parse — and
- * those records are the only pointers to their package directories. Refuse instead.
+ * those records are the only pointers to their package directories. Only a list that is genuinely
+ * absent (an empty list) or fully loaded is returned; anything else throws
+ * {@link InstalledPluginCatalogUnreadableError} before any write. Callers that change other state
+ * (staged files, the runtime) call this first, so a refusal leaves everything as it was.
  */
-async function readInstalledPluginRecordsForWrite(
+export async function readInstalledPluginRecordsForWrite(
   fs: PluginStagingFs
 ): Promise<readonly InstalledPluginRecord[]> {
   const catalog = await readInstalledPluginCatalog(fs);
   if (catalog.status === "unreadable") {
-    throw new Error(
-      "The installed-plugin catalog could not be read, so it cannot be rewritten without losing records. Resolve the catalog file first."
-    );
+    throw new InstalledPluginCatalogUnreadableError(catalog.reason ?? "the file could not be trusted");
   }
   return catalog.records;
 }
 
-/** Add or replace a record, keyed by id. */
+/**
+ * The tail of the in-process queue every read-modify-write of the list runs on. Two overlapping
+ * operations that each read the list, then save it with their own change, would otherwise both
+ * succeed with one change lost. One queue for the whole app: every staging port points at the same
+ * app-data directory.
+ */
+let catalogQueue: Promise<void> = Promise.resolve();
+
+/**
+ * Run `task` once every earlier list read-modify-write has settled, and hold the queue until it does.
+ *
+ * Wrap the whole operation (strict read, staging and runtime changes, final save), not just the save:
+ * a save under the lock that writes a list read outside it still loses the other writer's change.
+ * Not re-entrant: a task must never call another locked function, or it waits on itself.
+ */
+export function withInstalledPluginCatalogLock<T>(task: () => Promise<T>): Promise<T> {
+  const run = catalogQueue.then(task);
+  catalogQueue = run.then(
+    () => undefined,
+    () => undefined
+  );
+  return run;
+}
+
+/** `records` with `record` added, replacing any record of the same id. */
+export function withInstalledPluginRecord(
+  records: readonly InstalledPluginRecord[],
+  record: InstalledPluginRecord
+): readonly InstalledPluginRecord[] {
+  return [...records.filter((candidate) => candidate.id !== record.id), record];
+}
+
+/** `records` without the record of `pluginId`. */
+export function withoutInstalledPluginRecord(
+  records: readonly InstalledPluginRecord[],
+  pluginId: string
+): readonly InstalledPluginRecord[] {
+  return records.filter((candidate) => candidate.id !== pluginId);
+}
+
+/** Add or replace a record, keyed by id, as one locked read-modify-write. */
 export async function upsertInstalledPluginRecord(
   fs: PluginStagingFs,
   record: InstalledPluginRecord
 ): Promise<readonly InstalledPluginRecord[]> {
-  const existing = await readInstalledPluginRecordsForWrite(fs);
-  const next = [...existing.filter((candidate) => candidate.id !== record.id), record];
-  await saveInstalledPluginRecords(fs, next);
-  return next;
+  return withInstalledPluginCatalogLock(async () => {
+    const next = withInstalledPluginRecord(await readInstalledPluginRecordsForWrite(fs), record);
+    await saveInstalledPluginRecords(fs, next);
+    return next;
+  });
 }
 
-/** Forget a record. Returns the remaining records. */
+/** Forget a record, as one locked read-modify-write. Returns the remaining records. */
 export async function removeInstalledPluginRecord(
   fs: PluginStagingFs,
   pluginId: string
 ): Promise<readonly InstalledPluginRecord[]> {
-  const existing = await readInstalledPluginRecordsForWrite(fs);
-  const next = existing.filter((candidate) => candidate.id !== pluginId);
-  await saveInstalledPluginRecords(fs, next);
-  return next;
+  return withInstalledPluginCatalogLock(async () => {
+    const next = withoutInstalledPluginRecord(await readInstalledPluginRecordsForWrite(fs), pluginId);
+    await saveInstalledPluginRecords(fs, next);
+    return next;
+  });
 }
 
 /** Build the record for a freshly staged package. */

@@ -366,7 +366,7 @@ export function usePluginRuntime(providers: PluginRuntimeProviders): PluginRunti
       try {
         // Installs are reloaded asynchronously *after* the bundled plugins are already registered, so a
         // slow or broken install can never delay or block app startup.
-        const { installed, failures } = await loadInstalledPlugins({
+        const { installed, failures, catalogFailure } = await loadInstalledPlugins({
           runtime,
           fs: stagingFs,
           disabledIds: loadDisabledPluginIds(),
@@ -387,6 +387,11 @@ export function usePluginRuntime(providers: PluginRuntimeProviders): PluginRunti
             entry.descriptor?.deactivate?.();
           }
           return;
+        }
+        if (catalogFailure) {
+          // The list itself could not be read, so plugins it names may be missing from the manager.
+          // Say so, like any other install that did not load; nothing was written to the list.
+          runtime.panels.reportDiagnostic("installed-plugin-catalog-unreadable", catalogFailure.message);
         }
         for (const failure of failures) {
           runtime.panels.reportDiagnostic(
