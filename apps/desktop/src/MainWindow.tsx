@@ -8727,19 +8727,33 @@ export function MainWindow({
     setFreeformNativeBond(undefined);
   }, [assignHoveredNativeDeleteTarget]);
 
+  /**
+   * A status for one tab, whichever is active: the active tab shows it at once, another tab keeps it
+   * in its snapshot for when it is shown again. `statusRef` follows at once, so a tab switch in the
+   * same tick, before React renders, snapshots this status and not the one before it. False when the
+   * tab has closed.
+   */
+  const setTabStatus = useCallback((tabId: string, message: string): boolean => {
+    if (tabId === activeDocumentTabIdRef.current) {
+      statusRef.current = message;
+      setStatus(message);
+      return true;
+    }
+    const snapshot = documentTabSnapshotsRef.current.get(tabId);
+    if (!snapshot || !documentTabsRef.current.some(tab => tab.id === tabId)) return false;
+    documentTabSnapshotsRef.current.set(tabId, { ...snapshot, status: message });
+    return true;
+  }, []);
+
   const pasteTabIsCurrent = useCallback((anchor: ReturnType<typeof captureClipboardPasteAnchor>) =>
     activeDocumentTabIdRef.current === anchor.tabId &&
       requestDocumentKeysRef.current.get(anchor.tabId) === anchor.documentKey, []);
   // The notice goes to the tab in front and, in place of the paste's progress text it saved, to the tab
   // where the paste started, for when it is shown again.
   const reportPasteTabChange = useCallback((anchor: ReturnType<typeof captureClipboardPasteAnchor>) => {
-    const snapshot = documentTabSnapshotsRef.current.get(anchor.tabId);
-    if (anchor.tabId !== activeDocumentTabIdRef.current && snapshot) {
-      documentTabSnapshotsRef.current.set(anchor.tabId, { ...snapshot, status: PASTE_TAB_CHANGED_STATUS });
-    }
-    statusRef.current = PASTE_TAB_CHANGED_STATUS;
-    setStatus(PASTE_TAB_CHANGED_STATUS);
-  }, []);
+    setTabStatus(anchor.tabId, PASTE_TAB_CHANGED_STATUS);
+    setTabStatus(activeDocumentTabIdRef.current, PASTE_TAB_CHANGED_STATUS);
+  }, [setTabStatus]);
   const refusePasteAfterTabChange = useCallback((anchor: ReturnType<typeof captureClipboardPasteAnchor>): boolean => {
     if (pasteTabIsCurrent(anchor)) return false;
     reportPasteTabChange(anchor);
@@ -12394,24 +12408,6 @@ export function MainWindow({
     });
     dialogCoordinatorRef.current = coordinator;
     return () => { dialogCoordinatorRef.current = undefined; void coordinator.dispose(); };
-  }, []);
-
-  /**
-   * A status for one tab, whichever is active: the active tab shows it at once, another tab keeps it
-   * in its snapshot for when it is shown again. `statusRef` follows at once, so a tab switch in the
-   * same tick, before React renders, snapshots this status and not the one before it. False when the
-   * tab has closed.
-   */
-  const setTabStatus = useCallback((tabId: string, message: string): boolean => {
-    if (tabId === activeDocumentTabIdRef.current) {
-      statusRef.current = message;
-      setStatus(message);
-      return true;
-    }
-    const snapshot = documentTabSnapshotsRef.current.get(tabId);
-    if (!snapshot || !documentTabsRef.current.some(tab => tab.id === tabId)) return false;
-    documentTabSnapshotsRef.current.set(tabId, { ...snapshot, status: message });
-    return true;
   }, []);
 
   const openDroppedDocumentPaths = useCallback(async (paths: readonly string[]) => {

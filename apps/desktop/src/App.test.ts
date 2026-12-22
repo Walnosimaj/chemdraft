@@ -507,7 +507,7 @@ describe("ChemDraft desktop shell", () => {
     expect(mainWindowSource).not.toContain("tool.id === structureRotate3dCommandId");
     expect(implementationSource).toContain("tiltNativeMoleculeProjectedPlane");
     expect(implementationSource).toContain("tiltNativeMoleculePartsProjectedPlane");
-    expect(mainWindowSource).toContain("selectedFragmentBounds ? documentObjectCenter(selectedFragmentBounds) : documentObjectCenter(object)");
+    expect(mainWindowSource).toContain("moleculeResizeScaleCenter(object, corner, selectedFragmentBounds, selectedFragmentTarget)");
     expect(mainWindowSource).toContain('title={`3D rotate ${transformTargetLabel}`}');
     expect(mainWindowSource).toContain('data-tilt3d-icon="circular-arrow"');
     expect(appCss).toMatch(/\.object-tilt3d-handle\s*{[^}]*color:\s*var\(--cd-accent\);/s);
