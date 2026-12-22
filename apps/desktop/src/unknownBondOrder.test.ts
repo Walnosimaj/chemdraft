@@ -279,6 +279,10 @@ describe("persisted Spin models at rotation boundaries", () => {
   it.each(["unknown bond order", "perception failure"] as const)("refuses an overlay flatten after %s and commits nothing", async (failure) => {
     const molecule = unknownMolecule();
     molecule.bonds = molecule.bonds.map((bond) => ({ ...bond, order: "single" }));
+    // Draw the atoms inside the object's declared 100..200 box, well away from the page corner the
+    // press below lands on. The rotate area joins the selection box with the shown atoms
+    // (spinOverlayRotateBox), so atoms left at the origin would turn this press into a rotation.
+    molecule.atoms = molecule.atoms.map((atom) => ({ ...atom, x: atom.x + 140, y: atom.y + 140 }));
     const perception = vi.spyOn(oclAdapter, "perceiveStereoCentersFromMolfile");
     // Engine admission freezes test documents. Admit a mutable clone for this race fixture
     // so the live graph can acquire unknown orders after the spin session starts.
