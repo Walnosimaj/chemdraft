@@ -295,6 +295,83 @@ describe("request page fit", () => {
 });
 
 describe("verified request writes", () => {
+  describe("a double bond with one dashed line", () => {
+    /** Propene drawn from its depiction, its C=C given `bondStyle`. */
+    function propene(bondStyle: "dashed-second-line" | "dashed") {
+      const molecule = createNativeMolfileMolecule(createEmptyDocument(), { x: 300, y: 250 }, depictSmiles2D("C=CC").molfile, "molfile-v2000");
+      return { ...molecule, id: "propene", bonds: molecule.bonds.map(bond => bond.order === "double"
+        ? { ...bond, display: { ...bond.display, bondStyle } } : bond) };
+    }
+    const styled = (document: ChemDraftDocument) =>
+      (document.pages[0]!.objects.find(object => object.id === "propene") as MoleculeObject).bonds.find(bond => bond.order === "double")?.display?.bondStyle;
+
+    it("keeps the style on the bond a declared graph edit did not change", async () => {
+      const molecule = propene("dashed-second-line");
+      const f = setup([molecule.id], undefined, { objects: [molecule] });
+      try {
+        const methyl = molecule.atoms.find(atom => molecule.bonds.filter(bond =>
+          bond.fromAtomId === atom.id || bond.toAtomId === atom.id).every(bond => bond.order === "single"))!;
+        const requestId = await f.begin();
+        const result = await f.context.documents.applyRequestPatch!({ requestId,
+          patch: { op: "updateObject", objectId: molecule.id,
+            changes: { atoms: molecule.atoms.map(atom => atom === methyl ? { ...atom, element: "O" } : atom) } },
+          expectedStructures: [{ kind: "object", pageId: f.pageId, objectId: molecule.id, sourceSmiles: "C=CO" }] });
+        if (!result.ok) throw new Error(result.error.message);
+        expect(styled(f.pinned())).toBe("dashed-second-line");
+        expect(f.history).toHaveLength(1);
+      } finally { await f.finish(); }
+    }, 20_000);
+
+    it("keeps the style through a coordinate-only write", async () => {
+      const molecule = propene("dashed-second-line");
+      const f = setup([molecule.id], undefined, { objects: [molecule] });
+      try {
+        const requestId = await f.begin();
+        const result = await f.context.documents.applyRequestPatch!({ requestId,
+          patch: { op: "updateObject", objectId: molecule.id,
+            changes: { atoms: molecule.atoms.map(atom => ({ ...atom, x: atom.x + 12, y: atom.y + 4 })) } } });
+        if (!result.ok) throw new Error(result.error.message);
+        expect(styled(f.pinned())).toBe("dashed-second-line");
+      } finally { await f.finish(); }
+    }, 20_000);
+
+    it("still refuses the same edit on a molecule whose double bond has both lines dashed, as before", async () => {
+      const molecule = propene("dashed");
+      const f = setup([molecule.id], undefined, { objects: [molecule] });
+      try {
+        const before = f.pinned();
+        const methyl = molecule.atoms.find(atom => molecule.bonds.filter(bond =>
+          bond.fromAtomId === atom.id || bond.toAtomId === atom.id).every(bond => bond.order === "single"))!;
+        const requestId = await f.begin();
+        const result = await f.context.documents.applyRequestPatch!({ requestId,
+          patch: { op: "updateObject", objectId: molecule.id,
+            changes: { atoms: molecule.atoms.map(atom => atom === methyl ? { ...atom, element: "O" } : atom) } },
+          expectedStructures: [{ kind: "object", pageId: f.pageId, objectId: molecule.id, sourceSmiles: "C=CO" }] });
+        expect(result.ok).toBe(false);
+        expect(f.pinned()).toBe(before);
+      } finally { await f.finish(); }
+    }, 20_000);
+
+    it("still refuses a graph edit on a molecule holding a dative bond, as before", async () => {
+      const base = createNativeMolfileMolecule(createEmptyDocument(), { x: 300, y: 250 }, depictSmiles2D("CCN").molfile, "molfile-v2000");
+      const nitrogen = base.atoms.find(atom => atom.element === "N")!;
+      const molecule: MoleculeObject = { ...base, id: "dative",
+        bonds: base.bonds.map(bond => bond.fromAtomId === nitrogen.id || bond.toAtomId === nitrogen.id
+          ? { ...bond, display: { bondStyle: "dashed" as const } } : bond) };
+      const f = setup([molecule.id], undefined, { objects: [molecule] });
+      try {
+        const before = f.pinned();
+        const requestId = await f.begin();
+        const result = await f.context.documents.applyRequestPatch!({ requestId,
+          patch: { op: "updateObject", objectId: molecule.id,
+            changes: { atoms: molecule.atoms.map(atom => atom === nitrogen ? { ...atom, element: "O" } : atom) } },
+          expectedStructures: [{ kind: "object", pageId: f.pageId, objectId: molecule.id, sourceSmiles: "CC.O" }] });
+        expect(result.ok).toBe(false);
+        expect(f.pinned()).toBe(before);
+      } finally { await f.finish(); }
+    }, 20_000);
+  });
+
   it.each(pluginGraphEdits)("refreshes stored chemistry after a normalized plugin $name edit", async edit => {
     const molecule = graphEditFixture(createEmptyDocument(), edit);
     const f = setup([molecule.id], undefined, { objects: [molecule] });

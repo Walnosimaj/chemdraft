@@ -1,4 +1,4 @@
-import type { MoleculeObject } from "@chemdraft/chem-core";
+import { warningsBesideDashedSecondLine, type MoleculeObject } from "@chemdraft/chem-core";
 import { assertMoleculeMatchesSmiles, chemicalIdentitySource, type ChemicalIdentityFacts } from "@chemdraft/document-workflow-core";
 import { inspectStructureOffThread } from "../../depiction2d/identityClient";
 
@@ -36,7 +36,9 @@ export async function inspectSmiles(context: StructureInspectionContext, smiles:
 export async function inspectMolecule(context: StructureInspectionContext, molecule: MoleculeObject) {
   const warnings: string[] = [];
   const { molfile, molecule: serialized } = chemicalIdentitySource(molecule, warnings, "v2000");
-  if (warnings.length) throw new Error(warnings.join(" "));
+  // A double bond with one dashed line is written as the double bond it is; every other loss refuses.
+  const blocking = warningsBesideDashedSecondLine(warnings, serialized.bonds);
+  if (blocking.length) throw new Error(blocking.join(" "));
   const result = await context.chemistry.inspectStructure("molfile", molfile);
   if (!result.valid) throw new Error(result.reason);
   if (!result.canonicalSmiles) throw new Error("RDKit did not return a canonical SMILES.");

@@ -639,7 +639,11 @@ This fixture coverage does not claim general CDXML reaction compatibility or exa
 CDXML double bonds with `Order="2" Display="Wavy"` import as native `stereo: "either"` and export
 with the same attributes, preserving unknown E/Z even when the coordinates suggest an isomer.
 `DoublePosition` controls line placement and does not assign stereo. Ordinary double bonds retain
-their coordinate-derived E/Z. Unmapped double-bond `Display2` and `BS` attributes produce warnings
+their coordinate-derived E/Z. A double bond with `Display2="Dash"` and no `Display` (or
+`Display="Solid"`) imports as native `bondStyle: "dashed-second-line"`, a double bond with only its
+second line dashed, and exports as `Display2="Dash"` with no `Display`; with `Display="Dash"` it
+imports as the native double bond with both lines dashed. These are display only and never change the
+bond order or E/Z. Other double-bond `Display2` values or combinations, and `BS`, produce warnings
 naming the attribute and value. If an either bond also has a native bond style, visible export uses
 `Wavy` and warns that the additional style remains only in the native payload.
 

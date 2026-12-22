@@ -1,7 +1,12 @@
 import type { ChemDraftDocument, MoleculeBond, MoleculeObject } from "@chemdraft/chem-core";
 import { isEditableNativeMoleculeGraph } from "@chemdraft/document-workflow-core";
 import { renderedDoubleBondSide } from "@chemdraft/layout-engine";
-import { applyMoleculeDoubleBondPosition, type NativeBondOrderTarget } from "./documentWorkflow";
+import {
+  applyMoleculeDoubleBondPosition,
+  nativeDoubleBondToolStyleOf,
+  type NativeBondOrderTarget,
+  type NativeDoubleBondToolStyle
+} from "./documentWorkflow";
 
 /** The explicit stroke positions a repeated 2 press or Double Bond tool click steps through. */
 export type DoubleBondCyclePosition = "left" | "center" | "right";
@@ -56,8 +61,9 @@ export function cycleNativeDoubleBondPosition(
 /**
  * The shared decision for both gestures, the hover key 2 (`bond.setHoveredBondOrder.double`)
  * and a click with the Double Bond tool: when the requested plain double meets a plain double,
- * the gesture cycles the stroke position. Anything else returns undefined and keeps the existing
- * bond-order path (single -> double, 3 -> triple, the E/Z-unspecified tool, crossed doubles).
+ * or the one-line-dashed double tool meets such a double, the gesture cycles the stroke position.
+ * Anything else returns undefined and keeps the existing bond-order path (single -> double,
+ * 3 -> triple, the E/Z-unspecified tool, crossed doubles).
  * No platform branch: the same key and click reach this on macOS and Windows.
  */
 export function doubleBondGestureCycle(
@@ -65,8 +71,13 @@ export function doubleBondGestureCycle(
   target: Pick<NativeBondOrderTarget, "objectId" | "bondId">,
   order: MoleculeBond["order"],
   stereo?: "either",
-  drawnSide?: DoubleBondCyclePosition
+  drawnSide?: DoubleBondCyclePosition,
+  bondStyle?: NativeDoubleBondToolStyle
 ): DoubleBondCycleResult | undefined {
   if (order !== "double" || stereo !== undefined) return undefined;
+  // Only a bond the tool would draw cycles: the Double Bond tool or 2 first makes a
+  // one-line-dashed double plain, and the one-line-dashed tool first dashes a plain double.
+  const found = cycleTargetBond(document, target);
+  if (!found || nativeDoubleBondToolStyleOf(found.bond) !== bondStyle) return undefined;
   return cycleNativeDoubleBondPosition(document, target, drawnSide);
 }

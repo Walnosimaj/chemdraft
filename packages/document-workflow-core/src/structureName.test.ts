@@ -394,6 +394,17 @@ describe("nameStructure", () => {
     await expect(nameStructure(deps(), drawn)).resolves.toMatchObject({ status: "named", warnings: [] });
   });
 
+  it("still names a double bond with one dashed line, whose SMILES sentence is its own", async () => {
+    const drawn = molecule({ bonds: [{
+      id: "b1", fromAtomId: "a1", toAtomId: "a2", order: "double", display: { bondStyle: "dashed-second-line" }
+    }] });
+    const warnings: Parameters<typeof smilesExport.moleculeSmiles>[2] = [];
+    await smilesExport.moleculeSmiles(drawn, 0, warnings, async () => ({ smiles: "CCO" }));
+    expect(warnings).toContainEqual(expect.objectContaining({ code: "export.smiles_v2000_loss",
+      message: "A double bond with one dashed line has no SMILES form; written to SMILES as double, dashed style not preserved." }));
+    await expect(nameStructure(deps(), drawn)).resolves.toMatchObject({ status: "named", warnings: [] });
+  });
+
   it("still names resolved aromatic bonds with only a lost dashed display", async () => {
     const atoms = Array.from({ length: 6 }, (_, index) => ({
       id: `a${index}`, element: "C", x: Math.cos(index * Math.PI / 3) * 10,

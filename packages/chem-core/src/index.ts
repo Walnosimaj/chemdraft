@@ -318,6 +318,14 @@ export {
 export { isDativeBond, molfileWritableBonds, moleculeToMolfileV2000, moleculeToMolfileV3000, UnknownBondOrderError, type MolfileWriteOptions, type MolfileWriteResult } from "./molfile";
 
 export { bridgeBondIndices } from "./bondGraph";
+export {
+  bondKeepsDashedSecondLine,
+  dashedSecondLineWriterWarning,
+  isDashedSecondLineBond,
+  isDashedSecondLineWriterWarning,
+  reportDashedSecondLineBond,
+  warningsBesideDashedSecondLine
+} from "./dashedSecondLineBond";
 export { atomIgnoresStatedHydrogenCount, atomImpliedRadicalCount, moleculeRadicalCount, atomStatedHydrogenCount, atomWithIgnoredHydrogenCount, clearChangedAtomHydrogenHints,
   dropOrphanedHydrogenHints, ignoredHydrogenCountAtomKind, statedHydrogenCountNotCountedReason,
   statedHydrogenCountNotCountedText } from "./hydrogenHints";

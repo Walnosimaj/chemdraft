@@ -2870,6 +2870,9 @@ function exportBond(
     if (bondStyle) {
       attributes.push(`Display="${bondStyle}"`);
     }
+    if (bond.order === "double" && bond.display?.bondStyle === "dashed-second-line") {
+      attributes.push('Display2="Dash"');
+    }
   }
   if (bond.display?.doubleBondSide && bond.display.doubleBondSide !== "automatic") {
     attributes.push(`DoublePosition="${cdxmlDoublePositionName(bond.display.doubleBondSide)}"`);
@@ -5622,6 +5625,7 @@ function importFragment(
     }
     const dative = isCdxmlDativeOrder(bondElement.attributes.Order);
     const bondDisplay = cdxmlBondDisplay(bondElement.attributes.Display, bondElement.attributes.Order);
+    const secondLine = order === "double" && !dative ? cdxmlDoubleBondSecondLineStyle(bondElement.attributes) : undefined;
     if (dative) {
       // A dative bond is drawn dashed (`isDativeBond`), whatever Display said. A wedge, hash or bold
       // display cannot also be kept, and must not swap the endpoints either: CDXML writes a dative
@@ -5639,6 +5643,8 @@ function importFragment(
       // Explicit unknown E/Z must take precedence over stereo inferred from the 2D geometry.
       // DoublePosition controls line placement, not this stereochemical intent.
       bond.stereo = "either";
+    } else if (secondLine) {
+      bond.display = { ...(bond.display ?? {}), bondStyle: secondLine };
     } else if (bondDisplay) {
       if (bondDisplay.bondStyle === "dashed" && order === "single") {
         dashedSingleBondIds.push(bondId);
@@ -5664,10 +5670,12 @@ function importFragment(
       // These attributes are not mapped; name them rather than silently discarding the hint.
       for (const attribute of ["Display2", "BS"] as const) {
         const value = bondElement.attributes[attribute];
-        if (value) {
+        if (value && !(attribute === "Display2" && secondLine)) {
+          const display = attribute === "Display2" && bondElement.attributes.Display
+            ? ` with Display="${bondElement.attributes.Display}"` : "";
           warnings.push({
             code: "cdxml.bond_stereo_attribute_unsupported",
-            message: `${context.sourceFormat} double bond ${cdxmlBondId} attribute ${attribute}="${value}" is not mapped to native stereo. Display="Wavy" marks E/Z-unspecified bonds; otherwise E/Z may be derived from coordinates.`,
+            message: `${context.sourceFormat} double bond ${cdxmlBondId} attribute ${attribute}="${value}"${display} is not mapped to native stereo or style. Display="Wavy" marks E/Z-unspecified bonds; otherwise E/Z may be derived from coordinates.`,
             sourceObjectId: objectId,
             bondIds: [bondId]
           });
@@ -7918,10 +7926,21 @@ function cdxmlBondDisplay(
 
 function cdxmlBondDisplayForBondStyle(display: MoleculeBond["display"]): string | undefined {
   const bondStyle = display?.bondStyle;
-  if (!bondStyle) {
+  if (!bondStyle || bondStyle === "dashed-second-line") {
     return undefined;
   }
   return cdxmlBeginDisplayByBondStyle[bondStyle];
+}
+
+/**
+ * A double bond's second line drawn dashed (`Display2="Dash"`): with a solid first line (no Display, or
+ * Display="Solid") it is the one-line-dashed style; with a dashed first line both lines are dashed. Any other
+ * combination is not read here and is warned about by the caller.
+ */
+function cdxmlDoubleBondSecondLineStyle(attributes: Record<string, string | undefined>): BondDisplayStyle | undefined {
+  if (attributes.Display2 !== "Dash") return undefined;
+  if (attributes.Display === undefined || attributes.Display === "Solid") return "dashed-second-line";
+  return attributes.Display === "Dash" ? "dashed" : undefined;
 }
 
 /**

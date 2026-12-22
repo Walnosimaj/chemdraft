@@ -365,6 +365,7 @@ const BASE_IDS: readonly string[] = [
   "tool.chairCyclohexaneB",
   "tool.tripleBond",
   "tool.doubleBond:either",
+  "tool.doubleBond:dashed",
   "tool.art.reactionArrowBold",
   "tool.art.reactionArrowDashed",
   "tool.art.noReactionArrow",

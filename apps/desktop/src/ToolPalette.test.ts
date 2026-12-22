@@ -190,7 +190,8 @@ describe("ToolPalette schema-backed items", () => {
   it.each([
     ["tool.doubleBond", "tool.doubleBond", "Custom_Bond_Double"],
     ["tool.doubleBond", "tool.tripleBond", "Custom_Bond_Triple"],
-    ["tool.doubleBond", "tool.doubleBond:either", undefined]
+    ["tool.doubleBond", "tool.doubleBond:either", undefined],
+    ["tool.doubleBond", "tool.doubleBond:dashed", undefined]
   ] as const)("chooses %s → %s once and remembers its face and primary command", async (ownerId, id, asset) => {
     const item = getToolsetItemGroups("core.main").flat().find(entry => entry.id === ownerId)!;
     const { host, button, root, onInvoke } = await renderSchemaPalette(item);
@@ -219,7 +220,8 @@ describe("ToolPalette schema-backed items", () => {
       if (asset) expect(face).toBe(toolbarAsset(asset));
       else {
         expect(face).toBeUndefined();
-        expect(button.querySelector("svg path")?.getAttribute("d")).toBe("M4 15 20 9M6 19 18 5");
+        // The first path of the tool's own icon (eitherDoubleBond, or dashedDoubleBond's solid line).
+        expect(button.querySelector("svg path")?.getAttribute("d")).toBe(id === "tool.doubleBond:dashed" ? "M4 15 18 5" : "M4 15 20 9M6 19 18 5");
       }
       await render("tool.select");
       expect(button.getAttribute("data-command-id")).toBe(id);
@@ -268,7 +270,8 @@ describe("ToolPalette schema-backed items", () => {
       expect(onRequestFlyout).toHaveBeenCalledTimes(1);
       expect(onRequestFlyout.mock.calls[0][0].flyout).toMatchObject({
         flyoutId: "multiple-bond-tools", columns: 3,
-        commands: [{ id: "tool.doubleBond", enabled: true }, { id: "tool.tripleBond", enabled: true }, { id: "tool.doubleBond:either", enabled: true }]
+        commands: [{ id: "tool.doubleBond", enabled: true }, { id: "tool.tripleBond", enabled: true }, { id: "tool.doubleBond:either", enabled: true },
+          { id: "tool.doubleBond:dashed", enabled: true }]
       });
       expect(button.getAttribute("aria-haspopup")).toBe("menu");
       expect(button.getAttribute("aria-controls")).toBeNull();

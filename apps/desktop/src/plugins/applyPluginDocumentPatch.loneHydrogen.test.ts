@@ -418,6 +418,25 @@ describe("verifying a plugin insert of a lone H's cache", () => {
     expect(warn).not.toHaveBeenCalled();
   }, 60_000);
 
+  // A double bond with one dashed line is written as a plain double with one warning of its own; the CTAB is
+  // still ChemDraft's own writing of the drawing, so it is kept with no warning, as for a plain double.
+  it.each([
+    ["v2000", "dashed-second-line"], ["v3000", "dashed-second-line"], ["v2000", undefined], ["v3000", undefined]
+  ] as const)("keeps ChemDraft's own %s writing of an ethene drawn with bond style %s beside a lone H", async (flavor, bondStyle) => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const atoms = [atom("c1", "C", 300), atom("c2", "C", 314, 308), atom("h", "H", 350)];
+    const bonds = [{ ...bond("b1", "c1", "c2", bondStyle ? { bondStyle } : undefined), order: "double" as const }];
+    const drawn = moleculeOf("ethene", atoms, bonds, "", record("C", 0, 0, 0, 0));
+    const write = flavor === "v2000" ? moleculeToMolfileV2000 : moleculeToMolfileV3000;
+    const stored = { ...drawn, ...refreshedAt123(drawn), structureFormat: `molfile-${flavor}` as const,
+      structure: write(drawn, { kekuleBondOrders: new Map() }).contents };
+    const { applied, inserted } = verify(stored, false);
+    expect(applied.warnings).toEqual([]);
+    expect(cacheOf(inserted())).toEqual(cacheOf(stored));
+    expect(inserted().bonds[0]!.display?.bondStyle).toBe(bondStyle);
+    expect(warn).not.toHaveBeenCalled();
+  }, 60_000);
+
   // The verifier compares no radical, so a stored CTAB whose lone H is written with no radical (read as
   // H2: stale) beside a record stating H• must never pass silently: the refresh cannot confirm it, so
   // it keeps it as authored and names it, and the verifier refuses it as on release/1.2.3.

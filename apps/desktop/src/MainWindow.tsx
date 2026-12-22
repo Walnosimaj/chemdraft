@@ -580,6 +580,7 @@ import {
   applyNativeMoleculeBondOrderValueTarget,
   nativeBondCanBeMadePlain,
   nativeBondEditStatus,
+  nativeBondOrderEditStatus,
   applyNativeMoleculeDeleteTarget,
   nativeAtomHasExplicitLabel,
   applyNativeMoleculePartDeleteTargets,
@@ -3530,6 +3531,8 @@ export function MainWindow({
   const activeNativeBondDisplayStyle = activeNativeBondToolStyle && activeNativeBondToolStyle !== "solid"
     ? activeNativeBondToolStyle
     : undefined;
+  // The one-line-dashed double tool edits a clicked bond like the Double Bond tool, not like a style tool.
+  const activeNativeDoubleBondToolStyle = activeNativeBondDisplayStyle === "dashed-second-line" ? activeNativeBondDisplayStyle : undefined;
   const activeNativeTemplateId = nativeTemplateForToolCommand(activeToolState.activeCommandId);
   const bondToolActive = activeNativeBondToolStyle !== undefined;
   const activeChargeToolValue = chargeValueForToolCommand(activeToolState.activeCommandId);
@@ -5716,7 +5719,8 @@ export function MainWindow({
     setHoveredNativeAtom(undefined);
     assignHoveredNativeDeleteTarget(undefined);
     setFreeformNativeBond(undefined);
-    setStatus(nativeBondEditStatus(selectedDocument, nextDocument, madePlain ? "Made bond plain" : `Set hovered bond to ${order}`));
+    setStatus(nativeBondEditStatus(selectedDocument, nextDocument, madePlain ? "Made bond plain"
+      : nativeBondOrderEditStatus(selectedDocument, target, order, undefined, "Set hovered bond")));
   }, [assignHoveredNativeDeleteTarget, commitDocumentChange, selectedNativeMoleculePart]);
 
   const setHoveredNativeBondDisplayStyle = useCallback((bondStyle: NativeBondDisplayStyle) => {
@@ -18500,7 +18504,7 @@ export function MainWindow({
     setFreeformNativeBond(undefined);
     setStatus(atomCount > 2
       ? `Extended carbon chain to ${atomCount} atoms`
-      : `Inserted ${bondOrder === "single" ? nativeBondToolStatusLabel(bondStyle) : `${bondOrder} bond`} molecule`);
+      : `Inserted ${bondOrder === "single" || bondStyle === "dashed-second-line" ? nativeBondToolStatusLabel(bondStyle) : `${bondOrder} bond`} molecule`);
   }, [commitDocumentChange]);
 
   const applyNativeTemplateDocumentAtPoint = useCallback((
@@ -22711,7 +22715,7 @@ export function MainWindow({
       return;
     }
 
-    if (activeNativeBondDisplayStyle && object?.type === "molecule" && point && nativeMoleculeHit?.kind === "bond") {
+    if (activeNativeBondDisplayStyle && !activeNativeDoubleBondToolStyle && object?.type === "molecule" && point && nativeMoleculeHit?.kind === "bond") {
       event.preventDefault();
       event.stopPropagation();
       applyNativeBondDisplayStyleDocumentTarget({ objectId, ...nativeMoleculeHit }, activeNativeBondDisplayStyle);
@@ -23160,15 +23164,18 @@ export function MainWindow({
       event.stopPropagation();
       const target = { objectId, ...nativeMoleculeHit };
       const selectedDocument = selectDocumentObject(document, objectId);
-      const cycled = doubleBondGestureCycle(selectedDocument, target, activeNativeBondOrder, activeNativeBondStereo);
+      const cycled = doubleBondGestureCycle(selectedDocument, target, activeNativeBondOrder, activeNativeBondStereo,
+        undefined, activeNativeDoubleBondToolStyle);
       if (cycled) {
         // Display-only: the default PRESERVE_CHEMISTRY policy refuses any chemistry change.
         if (commitDocumentChange(cycled.document, cycled.undoLabel)) setStatus(cycled.undoLabel);
         return;
       }
-      const nextDocument = applyNativeMoleculeBondOrderValueTarget(selectedDocument, target, activeNativeBondOrder, activeNativeBondStereo);
+      const nextDocument = applyNativeMoleculeBondOrderValueTarget(selectedDocument, target, activeNativeBondOrder,
+        activeNativeBondStereo, activeNativeDoubleBondToolStyle);
       if (nextDocument === selectedDocument) {
-        setStatus(nativeBondOrderTargetRefusal(selectedDocument, target, activeNativeBondOrder) ?? "Bond order not changed");
+        setStatus(nativeBondOrderTargetRefusal(selectedDocument, target, activeNativeBondOrder, activeNativeDoubleBondToolStyle)
+          ?? "Bond order not changed");
         return;
       }
       commitDocumentChange(nextDocument, undefined, false, undefined, CHEMISTRY_EDIT);
@@ -23178,8 +23185,9 @@ export function MainWindow({
       setHoveredNativeAtom(undefined);
       assignHoveredNativeDeleteTarget(undefined);
       setFreeformNativeBond(undefined);
-      setStatus(nativeBondEditStatus(selectedDocument, nextDocument,
-        activeNativeBondStereo ? "Set double bond to E/Z unspecified" : `Set bond to ${activeNativeBondOrder}`));
+      setStatus(nativeBondEditStatus(selectedDocument, nextDocument, activeNativeBondStereo
+        ? "Set double bond to E/Z unspecified"
+        : nativeBondOrderEditStatus(selectedDocument, target, activeNativeBondOrder, activeNativeDoubleBondToolStyle, "Set bond")));
       return;
     }
 
@@ -23290,6 +23298,7 @@ export function MainWindow({
     activeNativeBondOrder,
     activeNativeBondStereo,
     activeNativeBondToolStyle,
+    activeNativeDoubleBondToolStyle,
     activeNativeTemplateId,
     addChargeToHoveredNativeAtom,
     assignHoveredNativeDeleteTarget,

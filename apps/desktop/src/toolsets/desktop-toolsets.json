@@ -422,6 +422,11 @@
                     "commandId": "tool.doubleBond:either",
                     "label": "E/Z-unspecified Double Bond",
                     "icon": "eitherDoubleBond"
+                  },
+                  {
+                    "commandId": "tool.doubleBond:dashed",
+                    "label": "Double Bond, One Line Dashed",
+                    "icon": "dashedDoubleBond"
                   }
                 ]
               },
@@ -772,7 +777,7 @@
                   },
                   {
                     "commandId": "tool.mechanismFishhook",
-                    "label": "Radical Push Arrow",
+                    "label": "Half-Headed Arrow (Radical, One Electron)",
                     "icon": "charge",
                     "assetName": "Custom_MechanismFishhook"
                   }
@@ -2685,7 +2690,7 @@
                   },
                   {
                     "commandId": "tool.mechanismFishhook",
-                    "label": "Radical Push Arrow",
+                    "label": "Half-Headed Arrow (Radical, One Electron)",
                     "icon": "charge",
                     "assetName": "Custom_MechanismFishhook"
                   }

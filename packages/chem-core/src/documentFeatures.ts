@@ -5,7 +5,7 @@ import { compareNativeVersions, isNativeRecord, nativeExtensionTarget, NativeDoc
 
 export const NativeDocumentBaselineAppVersion = "1.1.1";
 export const NativeDocumentFormatVersion = "1.2.0";
-export const NativeDocumentReaderVersion = "1.2.5";
+export const NativeDocumentReaderVersion = "1.2.6";
 /**
  * The forward-read gate: a file whose minAppVersion is above this gets the forward reader
  * (declared display-only fields preserved, future enum values degraded). It stays at the 1.2.4
@@ -75,6 +75,9 @@ export const NativeDocumentFeatureVersions: Readonly<Record<string, NativeDocume
   // #327: a wavy single bond explicitly leaves fromAtomId's stereochemistry unknown.
   // Dropping it would lose chemical meaning even though it lives in the display container.
   'value:pages.*.objects.*[type=molecule].bonds.*.display.bondStyle="wavy"': { introducedIn: "1.2.0", kind: "feature", ignorable: false },
+  // A double bond with one dashed line. Not ignorable: the 1.2.5 reader keeps it aside and writes it
+  // back over a later order change; this reader drops it there (MoleculeBondSchema).
+  'value:pages.*.objects.*[type=molecule].bonds.*.display.bondStyle="dashed-second-line"': { introducedIn: "1.2.6", kind: "feature", ignorable: false },
 
   // #335: scheme steps refer to shared drawables rather than owning duplicate objects.
   "field:pages.*.objects.*[type=reaction].arrowObjectIds": { introducedIn: "1.2.0", kind: "feature", ignorable: false },

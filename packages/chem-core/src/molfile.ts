@@ -48,6 +48,7 @@
  */
 
 import { bridgeBondIndices, isDativeBond } from "./bondGraph";
+import { isDashedSecondLineBond, reportDashedSecondLineBond } from "./dashedSecondLineBond";
 import { elementSymbols, isMetalSymbol } from "./elements";
 import { atomImpliedRadicalCount, atomStatedHydrogenCount } from "./hydrogenHints";
 import type { ChemDraftDocument, MoleculeAtom, MoleculeBond, MoleculeObject } from "./schemas";
@@ -240,6 +241,7 @@ function v3000BondAtomIds(bond: MoleculeBond, metalAtomIds: ReadonlySet<string>)
  */
 function warnUnsupportedDashedBondStyles(bonds: readonly MoleculeBond[], options: MolfileWriteOptions): void {
   for (const bond of bonds) {
+    if (isDashedSecondLineBond(bond)) reportDashedSecondLineBond(options.warnings, options.messageFormat);
     if (bond.display?.bondStyle === "dashed" && bond.order !== "single") {
       const code = resolvedMolfileBondCode(bond, options);
       const emittedOrder = code === 1 ? "single" : code === 2 ? "double" : code === 3 ? "triple" : code === 8 ? "any" : "aromatic";

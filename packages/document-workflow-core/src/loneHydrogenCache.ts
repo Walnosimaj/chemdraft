@@ -15,6 +15,7 @@ import {
   isDativeBond,
   moleculeToMolfileV2000,
   moleculeToMolfileV3000,
+  warningsBesideDashedSecondLine,
   withBracketChemistryWarnings,
   type ChemDraftDocument,
   type CompatibilityWarning,
@@ -416,7 +417,7 @@ function storedCtabIsOwnWriting(object: MoleculeObject): boolean {
     const written = object.structureFormat === "molfile-v2000"
       ? moleculeToMolfileV2000(object, options)
       : moleculeToMolfileV3000(object, options);
-    return written.warnings.length === 0 && written.contents === object.structure;
+    return warningsBesideDashedSecondLine(written.warnings, object.bonds).length === 0 && written.contents === object.structure;
   } catch {
     return false;
   }

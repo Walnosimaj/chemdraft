@@ -118,6 +118,27 @@ describe("supported and harmless atom stereo", () => {
   });
 });
 
+describe("a drawn double bond with a dashed display", () => {
+  async function propene(bondStyle: "dashed-second-line" | "dashed") {
+    const depiction = pastedStructureDepictionFromMolfile(await generateSmiles2DMolfile("C=CC"));
+    const molecule = createSmilesMolecule(createEmptyDocument(), { x: 100, y: 100 }, depiction, "C=CC");
+    if (molecule.type !== "molecule") throw new Error("Expected molecule");
+    return { ...molecule, bonds: molecule.bonds.map(bond => bond.order === "double" ? { ...bond, display: { ...bond.display, bondStyle } } : bond) };
+  }
+
+  it("matches the SMILES of the double bond it is when only one line is dashed", async () => {
+    const module = await ensureRdkit();
+    await expect(assertMoleculeMatchesSmiles(await propene("dashed-second-line"), "C=CC", async (_format, value, reference) =>
+      inspectHydrogenNormalizedIdentity(module, value, reference))).resolves.toBeUndefined();
+  });
+
+  it("still refuses when both lines are dashed, as before", async () => {
+    const module = await ensureRdkit();
+    await expect(assertMoleculeMatchesSmiles(await propene("dashed"), "C=CC", async (_format, value, reference) =>
+      inspectHydrogenNormalizedIdentity(module, value, reference))).rejects.toThrow(/Dashed display on a double bond/);
+  });
+});
+
 describe("chemical identity mismatch classification", () => {
   it("uses plain canonical identity without substructure search when the input has no stereo", async () => {
     const real = await ensureRdkit();

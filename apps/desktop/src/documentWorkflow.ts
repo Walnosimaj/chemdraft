@@ -149,6 +149,9 @@ import {
   UnknownBondOrderError,
   PageSizePresets,
   pageMarginFromLayout,
+  bondKeepsDashedSecondLine,
+  isDashedSecondLineBond,
+  warningsBesideDashedSecondLine,
   nativeDrawingStyleFromObjectStyle,
   nativeTextStyleFromObjectStyle,
   textStyleToObjectStyle,
@@ -887,6 +890,12 @@ export type NativeMoleculeDeleteHit =
 export type NativeMoleculeDeleteTarget = NativeMoleculeDeleteHit & { objectId: string };
 export type NativeBondOrderTarget = Extract<NativeMoleculeDeleteHit, { kind: "bond" }> & { objectId: string };
 export type NativeBondOrderValue = Extract<MoleculeBond["order"], "single" | "double" | "triple">;
+/** The display style a double-bond tool draws with: only the one-line-dashed double has one. */
+export type NativeDoubleBondToolStyle = "dashed-second-line";
+
+export function nativeDoubleBondToolStyleOf(bond: MoleculeBond): NativeDoubleBondToolStyle | undefined {
+  return isDashedSecondLineBond(bond) ? "dashed-second-line" : undefined;
+}
 export type NativeMoleculePartReorderTarget =
   | { objectId: string; kind: "atom"; atomId: string }
   | { objectId: string; kind: "bond"; bondId: string }
@@ -1531,7 +1540,8 @@ export function applyNativeChainTool(
 }
 
 export function nativeBondOrderForToolCommand(commandId: string): NativeBondOrderValue {
-  return commandId === "tool.doubleBond" || nativeBondStereoForToolCommand(commandId) === "either" ? "double" : commandId === "tool.tripleBond" ? "triple" : "single";
+  return commandId === "tool.doubleBond" || nativeBondStereoForToolCommand(commandId) === "either" ||
+    commandId === bondDrawingToolCommandId("double", "dashed") ? "double" : commandId === "tool.tripleBond" ? "triple" : "single";
 }
 
 export function nativeBondStereoForToolCommand(commandId: string): "either" | undefined {
@@ -1540,6 +1550,7 @@ export function nativeBondStereoForToolCommand(commandId: string): "either" | un
 
 export function nativeBondStyleForToolCommand(commandId: string): NativeBondToolStyle | undefined {
   if (nativeBondStereoForToolCommand(commandId)) return "solid";
+  if (commandId === bondDrawingToolCommandId("double", "dashed")) return "dashed-second-line";
   switch (commandId) {
     case "tool.bond":
     case "tool.doubleBond":
@@ -4376,7 +4387,7 @@ export type BenzeneFusionSideRecord = {
   ringAtomIds: string[];
   /** The new ring's bonds the enumeration assigns, in ring order. */
   changeableBondIds: string[];
-  /** Drawn bonds that never change (dative, dashed, wedge, hashed, wavy or stereo-marked). */
+  /** Drawn bonds that never change (dative, dashed, one line dashed, wedge, hashed, wavy or stereo-marked). */
   frozenBondIds: string[];
   candidates: BenzeneFusionCandidateRecord[];
   chosen: number;
@@ -4392,7 +4403,9 @@ export function compareBenzeneFusionRank(left: BenzeneFusionRank, right: Benzene
   return 0;
 }
 
-const benzeneFusionFrozenBondStyles: ReadonlySet<string> = new Set(["dashed", "wedge", "hashed", "wavy"]);
+// A double bond with one dashed line stays put like one with both lines dashed: moving its double
+// bond elsewhere in the ring would drop the style without a word.
+const benzeneFusionFrozenBondStyles: ReadonlySet<string> = new Set(["dashed", "wedge", "hashed", "wavy", "dashed-second-line"]);
 
 /** A drawn bond whose order and marker a benzene fusion never changes. */
 function benzeneFusionBondIsFrozen(bond: MoleculeBond): boolean {
@@ -11432,9 +11445,11 @@ export function applyNativeMoleculeBondOrderValueTarget(
   document: ChemDraftDocument,
   target: NativeBondOrderTarget,
   order: NativeBondOrderValue,
-  stereo?: "either"
+  stereo?: "either",
+  bondStyle?: NativeDoubleBondToolStyle
 ): ChemDraftDocument {
-  if (stereo && order !== "double") return document;
+  if ((stereo || bondStyle) && order !== "double") return document;
+  if (stereo && bondStyle) return document;
   const page = firstPage(document);
   const molecule = page.objects.find((object): object is MoleculeObject =>
     object.id === target.objectId && object.type === "molecule"
@@ -11450,7 +11465,7 @@ export function applyNativeMoleculeBondOrderValueTarget(
 
   const makePlain = order === "single" && nativeBondCanBeMadePlain(bond);
   // This display-only edit keeps the order, so order-change restrictions do not apply.
-  if (!makePlain && ((order === bond.order && bond.stereo === stereo) || !canSetNativeBondOrder(molecule, bond, order))) {
+  if (!makePlain && ((nativeBondAlreadyDrawnBy(bond, order, stereo, bondStyle)) || !canSetNativeBondOrder(molecule, bond, order))) {
     return document;
   }
 
@@ -11458,8 +11473,8 @@ export function applyNativeMoleculeBondOrderValueTarget(
     candidate.id === bond.id
       // Clearing an existing double bond's "either" stereo is not double-bond creation.
       ? makePlain ? nativeBondWithoutStereoDisplay(candidate)
-        : { ...nativeBondWithOrderAndDisplay(molecule, withoutDoubleBondStereo(candidate), order, bond.order !== "double"),
-            ...(stereo ? { stereo } : {}) }
+        : withDoubleBondToolStyle({ ...nativeBondWithOrderAndDisplay(molecule, withoutDoubleBondStereo(candidate), order, bond.order !== "double"),
+            ...(stereo ? { stereo } : {}) }, bondStyle)
       : candidate
   );
   const refreshed = stereo === "either"
@@ -11473,6 +11488,45 @@ export function applyNativeMoleculeBondOrderValueTarget(
     { op: "updateObject", objectId: molecule.id, changes: nextMolecule },
     { now: phase4Timestamp }
   );
+}
+
+/**
+ * The status line after a bond-order edit, worded by what changed: `subject` is "Set bond" or
+ * "Set hovered bond", and `document` is the document before the edit.
+ */
+export function nativeBondOrderEditStatus(
+  document: ChemDraftDocument,
+  target: NativeBondOrderTarget,
+  order: NativeBondOrderValue,
+  bondStyle: NativeDoubleBondToolStyle | undefined,
+  subject: string
+): string {
+  if (bondStyle) return `${subject} to a double bond with one line dashed`;
+  const bond = firstPage(document).objects.find((object): object is MoleculeObject =>
+    object.id === target.objectId && object.type === "molecule")?.bonds.find(candidate => candidate.id === target.bondId);
+  return order === "double" && bond && isDashedSecondLineBond(bond)
+    ? `${subject} to a plain double bond` : `${subject} to ${order}`;
+}
+
+/** Whether the bond is already what this order, stereo and double-bond style would draw. */
+function nativeBondAlreadyDrawnBy(
+  bond: MoleculeBond,
+  order: NativeBondOrderValue,
+  stereo: "either" | undefined,
+  bondStyle: NativeDoubleBondToolStyle | undefined
+): boolean {
+  return order === bond.order && bond.stereo === stereo &&
+    (order !== "double" || nativeDoubleBondToolStyleOf(bond) === bondStyle);
+}
+
+/**
+ * A double-bond tool's style replaces any other line style (bold, both lines dashed); the plain
+ * Double Bond tool, a crossed double or another order removes the one-line-dashed style.
+ */
+function withDoubleBondToolStyle(bond: MoleculeBond, bondStyle: NativeDoubleBondToolStyle | undefined): MoleculeBond {
+  if (bondStyle && bondKeepsDashedSecondLine(bond)) return nativeBondWithDisplayStyle(bond, bondStyle);
+  if (bond.display?.bondStyle !== "dashed-second-line") return bond;
+  return nativeBondWithoutStereoDisplay(bond);
 }
 
 /** Single-order edits clear explicitly authored stereo and dative displays. */
@@ -11525,7 +11579,8 @@ function nativeBondWithoutStereoDisplay(bond: MoleculeBond): MoleculeBond {
 export function nativeBondOrderTargetRefusal(
   document: ChemDraftDocument,
   target: NativeBondOrderTarget,
-  order: NativeBondOrderValue
+  order: NativeBondOrderValue,
+  bondStyle?: NativeDoubleBondToolStyle
 ): string | undefined {
   const molecule = firstPage(document).objects.find((object): object is MoleculeObject =>
     object.id === target.objectId && object.type === "molecule"
@@ -11536,7 +11591,9 @@ export function nativeBondOrderTargetRefusal(
     return "Bond order not changed: this molecule cannot be edited as a native graph";
   }
   if (order === "single" && nativeBondCanBeMadePlain(bond)) return undefined;
-  if (order === bond.order && bond.stereo !== "either") return `Bond is already ${order}`;
+  if (nativeBondAlreadyDrawnBy(bond, order, undefined, bondStyle)) {
+    return `Bond is already ${bondStyle ? "a double bond with one line dashed" : order}`;
+  }
   const reason = nativeBondOrderRefusalReason(molecule, bond, order);
   return reason ? `Bond order not changed: ${reason}` : undefined;
 }
@@ -11572,7 +11629,8 @@ function withStoredBondStereoMolfile(molecule: MoleculeObject): MoleculeObject {
     abbreviations: "rgroup", superatomGroups: expansions, placeholderAtoms,
     kekuleBondOrders: nativeBondOrderResolution(expanded.atoms, expanded.bonds).kekuleOrders
   });
-  if (molfile.warnings.length) throw new Error(`Cannot preserve chemistry while changing E/Z: ${molfile.warnings.join("; ")}`);
+  const blocking = warningsBesideDashedSecondLine(molfile.warnings, expanded.bonds);
+  if (blocking.length) throw new Error(`Cannot preserve chemistry while changing E/Z: ${blocking.join("; ")}`);
   return { ...molecule, structureFormat: "molfile-v2000", structure: preserveBondStereoSourceProperties(molecule, molfile.contents) };
 }
 
@@ -11760,7 +11818,9 @@ export function applyMoleculeBondStereo(
   const molecule = firstPage(document).objects.find((o): o is MoleculeObject => o.type === "molecule" && o.id === target.objectId)!;
   const bond = molecule.bonds.find(b => b.id === target.bondId)!;
   if ((bond.stereo === "either") === (value === "either")) return document;
-  const bonds = molecule.bonds.map(b => b.id === bond.id ? value === "either" ? { ...b, stereo: "either" as const } : withoutDoubleBondStereo(b) : b);
+  // A crossed double bond cannot keep one dashed line (MoleculeBondSchema).
+  const bonds = molecule.bonds.map(b => b.id === bond.id ? value === "either"
+    ? withDoubleBondToolStyle({ ...b, stereo: "either" as const }, undefined) : withoutDoubleBondStereo(b) : b);
   const changes = withStoredBondStereoMolfile({ ...molecule, bonds });
   return applyPatch(document, { op: "updateObject", objectId: molecule.id, changes }, { now: phase4Timestamp });
 }
@@ -25869,12 +25929,13 @@ function nextNativeBondOrder(molecule: MoleculeObject, bond: MoleculeBond): Mole
  * or triple bond they mean nothing, and keeping them would draw a wedge beside a line and bring the
  * old stereocentre back when the bond returns to single. Bold is a line style and stays. An explicit
  * ordinary-order request removes dashed, whose single-bond dative meaning includes its direction.
+ * A double bond with one dashed line stays only on a double bond.
  */
 function nativeBondStyleSurvivesOrder(
   bondStyle: NativeBondDisplayStyle | undefined,
   order: MoleculeBond["order"]
 ): boolean {
-  return bondStyle !== "dashed" &&
+  return bondStyle !== "dashed" && (bondStyle !== "dashed-second-line" || order === "double") &&
     (order === "single" || (bondStyle !== "wedge" && bondStyle !== "hashed" && bondStyle !== "wavy"));
 }
 

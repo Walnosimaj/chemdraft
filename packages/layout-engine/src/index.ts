@@ -2118,7 +2118,7 @@ function planNativeMoleculeGraphSvg(
       ),
       ...segments.flatMap((segment) =>
         // Only ink is replaced. Hit targets and hover/selection decorators above are unchanged.
-        sketchGeometry && bond.order !== "unknown" && (nativeBondDisplayStyle(bond) === "dashed" ||
+        sketchGeometry && bond.order !== "unknown" && (nativeBondLineDashed(bond, segment.segment) ||
           (nativeBondDisplayStyle(bond) === "hashed" && segment.segment === "primary"))
           ? [] :
         nativeBondSegmentFragments(
@@ -3309,7 +3309,7 @@ function moleculeBondSketchPathParts(
   }
 
   return splitSegmentByCrossingGaps(segment, crossingGaps).flatMap((visibleSegment, piece) =>
-    bondStyle === "dashed"
+    nativeBondLineDashed(segment.bond, segment.segment)
       ? moleculeSketchTickParts(nativeDashedBondDashes(visibleSegment, segment, drawingStyle), visibleSegment, drawingStyle, `${segment.key}:${piece}`, false)
       : [{ d: linePathD(visibleSegment) }]
   );
@@ -9260,7 +9260,7 @@ function bondLineInkOffsets(
     half = Math.max(half, nativeWedgeWidth(style, nativeStereoBondProfileLength(length, object, bond)) / 2);
   }
   const polygon = bondStyle === "wedge" && line.segment === "primary" && bond.order !== "unknown";
-  const dashed = bondStyle === "dashed";
+  const dashed = nativeBondLineDashed(bond, line.segment);
   return { low: -half, high: half, capPx: polygon || dashed ? 0 : bondLineCapReach(style) };
 }
 
@@ -13403,6 +13403,17 @@ function nativeBondDisplayStyle(bond: CoreMoleculeBond): BondDisplayStyle | unde
   return bond.display?.bondStyle;
 }
 
+/**
+ * Whether one drawn line of a bond is dashed: every line of a "dashed" bond, and only the second line
+ * (`segment` "secondary": the offset or inner line, or a centered double's second line) of a
+ * "dashed-second-line" double bond. Its first line stays solid and joins its neighbors as a plain double's.
+ */
+function nativeBondLineDashed(bond: CoreMoleculeBond, segment: PageBondLineSegment["segment"] | undefined): boolean {
+  const style = nativeBondDisplayStyle(bond);
+  return style === "dashed" || (style === "dashed-second-line" && segment === "secondary"
+    && bond.order === "double" && bond.stereo !== "either");
+}
+
 function nativeWavyBondAmplitude(drawingStyle: NativeDrawingStyle, length: number): number {
   return Math.min(drawingStyle.bondStrokeWidthPx * 1.6, drawingStyle.bondLengthPx * 0.075, length * 0.12);
 }
@@ -13592,7 +13603,7 @@ function joinBoldBondNeighbors(object: MoleculeObject, groups: readonly PageMole
 function nativeBondStrokePattern(
   bond: CoreMoleculeBond,
   drawingStyle: NativeDrawingStyle,
-  line?: Pick<PageBondLineSegment, "x1" | "y1" | "x2" | "y2">,
+  line?: Pick<PageBondLineSegment, "x1" | "y1" | "x2" | "y2"> & { segment?: PageBondLineSegment["segment"] },
   piece?: Pick<PageBondLineSegment, "x1" | "y1" | "x2" | "y2">
 ): Record<string, PageSvgAttributeValue> {
   if (bond.order === "unknown") {
@@ -13601,7 +13612,7 @@ function nativeBondStrokePattern(
       "stroke-dasharray": `0 ${formatNumber(Math.max(3, nativeBondStrokeWidth(bond, drawingStyle) * 2.5))}`
     };
   }
-  const dashed = nativeBondDisplayStyle(bond) === "dashed";
+  const dashed = nativeBondLineDashed(bond, line?.segment);
   if (!dashed) return { "stroke-linecap": drawingStyle.bondLineCap, "stroke-dasharray": undefined };
   const length = line ? Math.hypot(line.x2 - line.x1, line.y2 - line.y1) : undefined;
   const { dash, gap } = length === undefined ? nativeDashedBondPattern(drawingStyle) : nativeDashedBondFit(length, drawingStyle);
