@@ -20,6 +20,8 @@ import {
   atomLabelAnchorOffset,
   atomLabelLayout,
   atomLabelGlyphBounds,
+  moleculeDrawnBounds,
+  moleculeDrawnBoundsLimit,
   moleculeSelectionBounds,
   atomLabelRunAdvance,
   atomLabelHaloWidthPx,
@@ -192,6 +194,33 @@ describe("preset colour and handwriting regression coverage", () => {
     molecule.bonds = [];
     molecule.x = 100; molecule.y = 100; molecule.width = 120; molecule.height = 120;
     expect(moleculeSelectionBounds(molecule)).toBe(molecule);
+  });
+
+  // #766: a copy measures a molecule's drawing only where `moleculeDrawnBoundsLimit` could reach its crop's edge.
+  it.each(presetRenderingCases)("$name: the drawn-bounds limit holds every label and bond drawn", ({ style }) => {
+    const base = presetRenderingMolecule(style);
+    const atoms: MoleculeObject["atoms"] = [
+      { id: "r", element: "C", x: 200, y: 200, formalCharge: 0 },
+      { id: "e", element: "CO2CH2CH2OCH3", labelLiteral: true, x: 230, y: 200, formalCharge: 0 },
+      { id: "b", element: "NHBoc", labelLiteral: true, x: 170, y: 200, formalCharge: 0 },
+      { id: "n", element: "N", x: 200, y: 170, formalCharge: 1, isotope: 15 },
+      { id: "s", element: "S", x: 200, y: 230, formalCharge: -1, labelOffset: { x: 12, y: 40 } }
+    ];
+    const bonds: MoleculeObject["bonds"] = [
+      { id: "b0", fromAtomId: "r", toAtomId: "e", order: "double" },
+      { id: "b1", fromAtomId: "r", toAtomId: "b", order: "single", display: { bondStyle: "wedge" } },
+      { id: "b2", fromAtomId: "r", toAtomId: "n", order: "single", display: { bondStyle: "bold" } },
+      { id: "b3", fromAtomId: "r", toAtomId: "s", order: "single" }
+    ];
+    for (const extra of [{}, { rotation: 35 }, { style: { ...base.style, atomLabelPlacements: { n: "above", e: "below" } } }]) {
+      const molecule = { ...base, atoms, bonds, x: 150, y: 160, width: 100, height: 80, ...extra } as MoleculeObject;
+      const drawn = moleculeDrawnBounds(molecule)!, limit = moleculeDrawnBoundsLimit(molecule)!;
+      expect(drawn.width).toBeGreaterThan(60);
+      expect(limit.x).toBeLessThanOrEqual(drawn.x);
+      expect(limit.y).toBeLessThanOrEqual(drawn.y);
+      expect(limit.x + limit.width).toBeGreaterThanOrEqual(drawn.x + drawn.width);
+      expect(limit.y + limit.height).toBeGreaterThanOrEqual(drawn.y + drawn.height);
+    }
   });
 });
 

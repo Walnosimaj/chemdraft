@@ -5,8 +5,7 @@ import {
 } from "@chemdraft/chem-core";
 import { moleculeGeometryFromAtoms, phase4Timestamp } from "@chemdraft/document-workflow-core";
 import {
-  atomLabelGlyphBounds, planMoleculeAtomLabels, textVisualBoundsForPageFit, transformPointForObject, visualEffectInkReachPx,
-  type LayoutBounds
+  atomLabelGlyphBounds, planMoleculeAtomLabels, textVisualBoundsForPageFit, transformPointForObject, type LayoutBounds
 } from "@chemdraft/layout-engine";
 import {
   copyAsScopedDocument, createNativeArtGraphicObject, createNativeSingleBondMolecule, createPhase4Document, exportPhase4Svg
@@ -159,6 +158,34 @@ describe("Copy holds every drawn label (#766)", () => {
   });
 });
 
+/** A rounded art rectangle at (200, 200), with `effects` when given. */
+function art(effects?: readonly Record<string, unknown>[]): DocumentObject {
+  const plain = createNativeArtGraphicObject(createPhase4Document("art"), { x: 200, y: 200 }, "tool.art.rectGloss")!;
+  return effects ? { ...plain, style: { ...plain.style, effects } } as DocumentObject : plain;
+}
+
+describe("Copy among many molecules", () => {
+  // Only molecules that could reach the crop's edge are measured; the rest keep the crop as it was.
+  it("holds a CO2Et at the right edge of a grid of ethanols, and keeps the stored-frame crop on the other sides", () => {
+    const grid = Array.from({ length: 60 }, (_, index) => {
+      const x = 100 + (index % 10) * 70, y = 100 + Math.floor(index / 10) * 60;
+      return { ...molecule([{ x, y }, { x: x + dx, y: y - dy }, { element: "O", x: x + 2 * dx, y }], [[0, 1], [1, 2]]), id: `g${index}` };
+    });
+    const ester = { ...benzylEster(), id: "ester" };
+    const shift = (grid[9]!.x + grid[9]!.width) - ester.x - 20;
+    const placed = { ...ester, x: ester.x + shift, atoms: ester.atoms.map(atom => ({ ...atom, x: atom.x + shift })) };
+    const objects = [...grid, placed];
+    const page = copyAsScopedDocument(documentWith(...objects)).pages[0]!;
+    const copy = page.objects.find((object): object is MoleculeObject => object.id === "ester")!;
+    expect(clearance(labelBoxes(copy), page)).toBeGreaterThanOrEqual(8);
+    const minX = Math.min(...objects.map(object => object.x)), minY = Math.min(...objects.map(object => object.y));
+    const maxY = Math.max(...objects.map(object => object.y + object.height));
+    expect(copy.x - placed.x).toBe(16 - minX);
+    expect(copy.y - placed.y).toBe(16 - minY);
+    expect(page.height).toBe(maxY - minY + 32);
+  });
+});
+
 describe("a copy whose drawing fits its stored frame keeps exactly its old crop", () => {
   it.each([
     ["ethanol", () => molecule([{ x: 200, y: 200 }, { x: 200 + dx, y: 200 - dy }, { element: "O", x: 200 + 2 * dx, y: 200 }], [[0, 1], [1, 2]])],
@@ -172,6 +199,21 @@ describe("a copy whose drawing fits its stored frame keeps exactly its old crop"
     expect(copy.x).toBe(source.x + (16 - source.x));
     expect(copy.y).toBe(source.y + (16 - source.y));
     expect(clearance(labelBoxes(copy), page)).toBeGreaterThanOrEqual(8);
+  });
+
+  // Only molecules, text and tables grow the crop: art keeps its frame crop, shadow and glow included.
+  it.each([
+    ["plain art", () => art()],
+    ["shadowed art", () => art([{ kind: "shadow", color: "#111111", opacity: 0.28, offsetX: 6, offsetY: 6, blurPx: 4 }])],
+    ["glowing art", () => art([{ kind: "glow", color: "#1d7f68", opacity: 0.4, blurPx: 8 }])]
+  ])("%s", (_name, build) => {
+    const source = build();
+    const page = copyAsScopedDocument(documentWith(source)).pages[0]!;
+    const copy = page.objects[0]!;
+    expect(page.width).toBe((source.x + source.width) - source.x + 32);
+    expect(page.height).toBe((source.y + source.height) - source.y + 32);
+    expect(copy.x).toBe(source.x + (16 - source.x));
+    expect(copy.y).toBe(source.y + (16 - source.y));
   });
 });
 
@@ -187,19 +229,5 @@ describe("Copy holds a text box's overflowing lines", () => {
     expect(clearance([textVisualBoundsForPageFit(copy)], page)).toBeGreaterThanOrEqual(8);
     expect(page.width).toBeCloseTo(drawn.width + 32, 6);
     expect(page.height).toBeCloseTo(drawn.height + 32, 6);
-  });
-});
-
-describe("Copy holds art's shadow and glow", () => {
-  it("grows the page by the glow's reach around a rectangle, and keeps the plain rectangle's crop", () => {
-    const plain = createNativeArtGraphicObject(createPhase4Document("art"), { x: 200, y: 200 }, "tool.art.rectGloss")!;
-    const plainPage = copyAsScopedDocument(documentWith(plain)).pages[0]!;
-    expect(plainPage.width).toBe((plain.x + plain.width) - plain.x + 32);
-    const glowing = { ...plain, style: { ...plain.style, effects: [{ kind: "glow" as const, blurPx: 8, spreadPx: 4 }] } };
-    const reach = visualEffectInkReachPx(glowing.style);
-    expect(reach).toBeGreaterThan(16);
-    const page = copyAsScopedDocument(documentWith(glowing)).pages[0]!;
-    expect(page.width).toBeCloseTo(plain.width + reach * 2 + 32, 6);
-    expect(page.height).toBeCloseTo(plain.height + reach * 2 + 32, 6);
   });
 });

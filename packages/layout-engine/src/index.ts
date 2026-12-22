@@ -7684,15 +7684,6 @@ function svgEffectPadding(effect: NativeArtEffectPlan): number {
   return 0;
 }
 
-/** How far past its ink an object styled with `style` can paint through a shadow or glow: the reach its SVG
- *  filter region reserves for each effect (`svgEffectPadding`), 0 with neither. A crop that keeps a styled
- *  object whole grows its drawn bounds by this on every side. */
-export function visualEffectInkReachPx(style: Record<string, unknown>): number {
-  const effects = visualEffectsForStyle(style);
-  if (!effects.some((effect) => effect.kind === "shadow" || effect.kind === "glow")) return 0;
-  return Math.max(0, ...visualEffectPlansForStyle({ objectId: "effect-reach", style }).map(svgEffectPadding));
-}
-
 function svgEffectFilterRegionForBounds(
   effects: readonly NativeArtEffectPlan[],
   bounds: { x: number; y: number; width: number; height: number }
@@ -9805,9 +9796,10 @@ export function planMoleculeAtomLabels(
   object: MoleculeObject,
   resolution: NativeBondOrderResolution = nativeBondOrderResolution(object.atoms, object.bonds),
   /** Plan only these atoms' labels; omitted, every atom's. */
-  atomIds?: ReadonlySet<string>
+  atomIds?: ReadonlySet<string>,
+  /** The molecule's drawing style, where the caller has it already. */
+  drawingStyle: NativeDrawingStyle = nativeDrawingStyleFromObjectStyle(object.style)
 ): AtomLabelPlan[] {
-  const drawingStyle = nativeDrawingStyleFromObjectStyle(object.style);
   // Derived once per molecule, on the first moved sign: one pass over the bonds, not one per sign.
   let depthWeights: ReadonlyMap<string, number | undefined> | undefined;
   const depthWeightOf = (atomId: string) =>
@@ -9943,15 +9935,17 @@ function atomLabelPlacementOffsetBound(object: MoleculeObject, drawingStyle: Nat
     !!placements && typeof placements === "object" && !Array.isArray(placements)
     && Object.values(placements as Record<string, unknown>).some((value) => value === "above" || value === "below"));
   if (!placedOff) return 0;
-  const largest = (map: unknown, fallback: number) => {
-    let value = fallback;
-    for (const entry of map && typeof map === "object" && !Array.isArray(map) ? Object.values(map as Record<string, unknown>) : []) {
-      if (typeof entry === "number" && Number.isFinite(entry)) value = Math.max(value, entry);
-    }
-    return value;
-  };
-  return 2 * largest(object.style.atomLabelFontSizes, drawingStyle.atomLabelFontSizePx)
-    + largest(object.style.atomLabelPaddings, drawingStyle.atomLabelPaddingPx);
+  return 2 * largestStyleNumber(object.style.atomLabelFontSizes, drawingStyle.atomLabelFontSizePx)
+    + largestStyleNumber(object.style.atomLabelPaddings, drawingStyle.atomLabelPaddingPx);
+}
+
+/** The largest of `fallback` and the numbers of a per-atom style map (`atomLabelFontSizes`). */
+function largestStyleNumber(map: unknown, fallback: number): number {
+  let value = fallback;
+  for (const entry of map && typeof map === "object" && !Array.isArray(map) ? Object.values(map as Record<string, unknown>) : []) {
+    if (typeof entry === "number" && Number.isFinite(entry)) value = Math.max(value, entry);
+  }
+  return value;
 }
 
 /**
@@ -10827,8 +10821,8 @@ export function atomProblemBadgeCentre(
 /** Selection frames are unrotated page coordinates, like the atoms. An atom label can reach past the
  * stored atom frame (a CO2Et at a chain's end, #766), in every font, so the frame holds each label box
  * (`AtomLabelLayout.bounds`, charge, isotope and hydrogen runs included) of the atoms in `atomIds` (every
- * atom when omitted). A frame whose labels fit inside it is returned as it is. The frame is drawn chrome
- * only: rotation pivots and resize centres are measured from the atoms and the stored frame, never from it. */
+ * atom when omitted). A frame whose labels fit inside it is returned as it is. Rotation pivots and resize
+ * centres stay the atoms' and the stored frame's. */
 export function moleculeSelectionBounds(
   object: MoleculeObject,
   frame: LayoutBounds = object,
@@ -10984,28 +10978,66 @@ export function moleculeVisualBoundsForArrangement(object: MoleculeObject): Layo
 }
 
 /**
- * Everything a molecule draws, in page axes, never less than its stored frame: the frame and each label's
- * layout box, charge, isotope and hydrogen runs included (`moleculeVisualBoundsForArrangement`), the bond and
- * wedge ink at its stroke width, each label's glyphs and the structure indicators (`measureObjectDepiction`),
- * a label background's halo, and the reach of a shadow or glow (`visualEffectInkReachPx`). What a crop must
- * hold so that no part of the molecule is cut off.
+ * Page-axis bounds of what a molecule draws (#766): each atom label's box, its charge, isotope and hydrogen runs
+ * included, and its bonds' and wedges' ink at their stroke width. Plans the labels once and builds no outline.
+ * Null when the molecule is not a native graph or draws nothing.
  */
-export function moleculeDrawnBounds(object: MoleculeObject): LayoutBounds {
-  const plans = planMoleculeAtomLabels(object);
-  const halos = plans.filter((plan) => plan.backgroundVisible).map((plan) => {
-    const half = atomLabelHaloWidthPx(plan.drawingStyle) / 2, box = plan.layout.bounds;
-    return rotateInkBounds(object, { x: plan.anchor.x + box.x - half, y: plan.anchor.y + box.y - half,
-      width: box.width + half * 2, height: box.height + half * 2 });
-  });
-  const measured = isNativeMoleculeGraph(object) ? measureObjectDepiction(emptyDepictionPage, object)?.bounds : undefined;
-  const drawn = unionLayoutBounds([moleculeVisualBoundsForArrangement(object), ...(measured ? [measured] : []), ...halos])!;
-  const reach = visualEffectInkReachPx(object.style);
-  return reach > 0 ? { x: drawn.x - reach, y: drawn.y - reach, width: drawn.width + reach * 2, height: drawn.height + reach * 2 }
-    : drawn;
+export function moleculeDrawnBounds(object: MoleculeObject): LayoutBounds | null {
+  if (!isNativeMoleculeGraph(object)) return null;
+  const resolution = nativeBondOrderResolution(object.atoms, object.bonds);
+  const style = nativeDrawingStyleFromObjectStyle(object.style);
+  const labels = planMoleculeAtomLabels(object, resolution, undefined, style);
+  const turned = object.rotation !== 0;
+  let left = Infinity, top = Infinity, right = -Infinity, bottom = -Infinity;
+  const include = (x: number, y: number) => {
+    const point = turned ? transformPointForObject(object, { x, y }) : { x, y };
+    left = Math.min(left, point.x); top = Math.min(top, point.y);
+    right = Math.max(right, point.x); bottom = Math.max(bottom, point.y);
+  };
+  const add = (point: LayoutPoint, r = 0) => {
+    if (!Number.isFinite(point.x) || !Number.isFinite(point.y)) return;
+    include(point.x - r, point.y - r); include(point.x + r, point.y + r);
+    if (turned && r > 0) { include(point.x - r, point.y + r); include(point.x + r, point.y - r); }
+  };
+  for (const plan of labels) {
+    const box = plan.layout.bounds, x = plan.anchor.x + box.x, y = plan.anchor.y + box.y;
+    add({ x, y }); add({ x: x + box.width, y: y + box.height });
+    if (turned) { add({ x: x + box.width, y }); add({ x, y: y + box.height }); }
+  }
+  forEachMoleculeBondDrawnFragment(object, labels, resolution,
+    (fragment, _bond, drawing) => visitBondFragmentInk(fragment, drawing.bondStrokeWidthPx, add), style);
+  return left <= right ? { x: left, y: top, width: right - left, height: bottom - top } : null;
 }
 
-/** `measureObjectDepiction` reads its page only to resolve a mechanism arrow's anchors; a molecule needs none. */
-const emptyDepictionPage = { id: "depiction-page", objects: [] } as unknown as DocumentPage;
+/**
+ * A page-axis box sure to hold `moleculeDrawnBounds`, found without planning labels or bonds, so that a crop over
+ * many molecules measures only those that could reach its edge. Generous by design: every atom is taken as
+ * labelled, with 1.5 em of the molecule's largest label font (the widest glyph is about 1 em) for each
+ * character its label could hold (its text, hydrogen count, charge, isotope and radicals, and eight more for the H,
+ * the sign, a scheme abbreviation and two to spare), plus its stated offset or a placement above or below and twice
+ * the largest label padding; bond and wedge ink get a bond length and the widest molecule stroke. A stroke wider
+ * than a bond length is not covered.
+ * Null when `moleculeDrawnBounds` is.
+ */
+export function moleculeDrawnBoundsLimit(object: MoleculeObject): LayoutBounds | null {
+  if (!isNativeMoleculeGraph(object) || object.atoms.length === 0) return null;
+  const style = nativeDrawingStyleFromObjectStyle(object.style);
+  const em = largestStyleNumber(object.style.atomLabelFontSizes, style.atomLabelFontSizePx);
+  const placedOff = atomLabelPlacementOffsetBound(object, style);
+  const digits = (value: number | undefined) => String(Math.abs(value ?? 0)).length;
+  let left = Infinity, top = Infinity, right = -Infinity, bottom = -Infinity, label = 0;
+  for (const atom of object.atoms) {
+    left = Math.min(left, atom.x); top = Math.min(top, atom.y); right = Math.max(right, atom.x); bottom = Math.max(bottom, atom.y);
+    const characters = atom.element.length + digits(atom.hydrogenCount) + digits(atom.formalCharge) + digits(atom.isotope) +
+      (atom.markRadicals ?? 0) + 8;
+    const offset = atom.labelOffset ? Math.hypot(atom.labelOffset.x, atom.labelOffset.y) : placedOff;
+    label = Math.max(label, 1.5 * em * characters + offset);
+  }
+  const reach = label + 2 * largestStyleNumber(object.style.atomLabelPaddings, style.atomLabelPaddingPx) +
+    style.bondLengthPx + Math.max(style.bondStrokeWidthPx, style.bondBoldWidthPx);
+  const box = { x: left - reach, y: top - reach, width: right - left + reach * 2, height: bottom - top + reach * 2 };
+  return object.rotation !== 0 ? rotateInkBounds(object, box) : box;
+}
 
 /** Reaction spacing measures painted bonds and atom labels, never the padded storage frame. */
 export function moleculeInkBounds(object: MoleculeObject): LayoutBounds {
@@ -11275,11 +11307,11 @@ function forEachMoleculeBondDrawnFragment(
   object: MoleculeObject,
   labels: readonly AtomLabelPlan[],
   resolution: NativeBondOrderResolution,
-  visit: (fragment: PageSvgElementFragment, bond: CoreMoleculeBond, drawing: NativeDrawingStyle) => void
+  visit: (fragment: PageSvgElementFragment, bond: CoreMoleculeBond, drawing: NativeDrawingStyle) => void,
+  style: NativeDrawingStyle = nativeDrawingStyleFromObjectStyle(object.style)
 ): void {
   const byLabel = new Map(labels.map(plan => [plan.atom.id, plan]));
   const atoms = new Map(object.atoms.map(atom => [atom.id, atom]));
-  const style = nativeDrawingStyleFromObjectStyle(object.style);
   const sides = ringInteriorBondSides(object);
   for (const bond of object.bonds) {
     const from = atoms.get(bond.fromAtomId), to = atoms.get(bond.toAtomId);
@@ -11305,6 +11337,16 @@ function moleculeBondDrawnFragments(
     .forEach((segment, i) => nativeBondSegmentFragments(object, { ...segment, bond, key: `${bond.id}-${i}` }, drawing, 1, [], resolution)
       .forEach(fragment => visit(fragment, drawing)));
 }
+/** Each point of a bond fragment's ink, and its children's, with the stroke's half width there
+ * (`strokeWidth` where the fragment sets none). */
+function visitBondFragmentInk(fragment: PageSvgElementFragment, strokeWidth: number, add: (point: LayoutPoint, radius: number) => void): void {
+  const a=fragment.attrs,r=a.stroke==='none' ? 0 : Number(a['stroke-width']??strokeWidth)/2;
+  if(fragment.tag==='line') {add({x:Number(a.x1),y:Number(a.y1)},r);add({x:Number(a.x2),y:Number(a.y2)},r);}
+  else if(fragment.tag==='polygon' && typeof a.points==='string') a.points.trim().split(/\s+/).forEach(pair=>{const [x,y]=pair.split(',').map(Number);add({x:x!,y:y!},r);});
+  else if(fragment.tag==='path' && typeof a.d==='string') svgPathSamplePoints(a.d).forEach(p=>add(p,r));
+  fragment.children.forEach(c=>{if(c.kind==='element') visitBondFragmentInk(c,strokeWidth,add);});
+}
+
 /** Tight outer ink envelope. Uses the renderer's bond, wedge/hash and label plans, never the
  * molecule's padded storage box. A hull keeps arrows out of ring interiors and empty cavities. */
 export function moleculeOutlineForArrangement(object: MoleculeObject): LayoutPoint[] {
@@ -11316,14 +11358,7 @@ export function moleculeOutlineForArrangement(object: MoleculeObject): LayoutPoi
   const add=(p:LayoutPoint,r=0)=>{for(const dx of [-r,r]) for(const dy of [-r,r]) points.push({x:p.x+dx,y:p.y+dy});};
   labels.forEach(p=>{const b=p.layout.bounds;add({x:p.anchor.x+b.x,y:p.anchor.y+b.y});add({x:p.anchor.x+b.x+b.width,y:p.anchor.y+b.y+b.height});
     add({x:p.anchor.x+b.x+b.width,y:p.anchor.y+b.y});add({x:p.anchor.x+b.x,y:p.anchor.y+b.y+b.height});});
-  const collect=(fragment:PageSvgElementFragment)=>{
-    const a=fragment.attrs,r=a.stroke==='none' ? 0 : Number(a['stroke-width']??style.bondStrokeWidthPx)/2;
-    if(fragment.tag==='line') {add({x:Number(a.x1),y:Number(a.y1)},r);add({x:Number(a.x2),y:Number(a.y2)},r);}
-    else if(fragment.tag==='polygon' && typeof a.points==='string') a.points.trim().split(/\s+/).forEach(pair=>{const [x,y]=pair.split(',').map(Number);add({x,y},r);});
-    else if(fragment.tag==='path' && typeof a.d==='string') svgPathSamplePoints(a.d).forEach(p=>add(p,r));
-    fragment.children.forEach(c=>{if(c.kind==='element') collect(c);});
-  };
-  forEachMoleculeBondDrawnFragment(object,labels,resolution,fragment=>collect(fragment));
+  forEachMoleculeBondDrawnFragment(object,labels,resolution,fragment=>visitBondFragmentInk(fragment,style.bondStrokeWidthPx,add));
   if(!points.length) object.atoms.forEach(p=>add(p,style.bondStrokeWidthPx/2));
   if(!points.length) [object,{x:object.x+object.width,y:object.y},
     {x:object.x+object.width,y:object.y+object.height},{x:object.x,y:object.y+object.height}].forEach(p=>add(p));

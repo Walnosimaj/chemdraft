@@ -9,8 +9,8 @@ import {
 import { degreesToRadians } from "../canvasPrimitives";
 import { isNativeMoleculeGraph } from "../documentLookup";
 import type { ClientPoint } from "../types/canvasTypes";
-import type { MoleculeTransformFrame, ObjectTransformPreviewState } from "../types/gestureStateTypes";
-import type { ContextMenuSelection, NativeMoleculeSelectionPart } from "../types/selectionTypes";
+import type { MoleculeTransformFrame, ObjectResizeCorner, ObjectTransformPreviewState } from "../types/gestureStateTypes";
+import type { ContextMenuSelection, NativeMoleculeSelectionPart, NativeMoleculeTransformableSelectionPart } from "../types/selectionTypes";
 import { pointInRect } from "./hitGeometry";
 import { nativeRingSelectionItems, nativeSelectionCoveredAtomIds, nativeTransformableSelectionPart } from "./nativeSelectionParts";
 import { objectBounds } from "./regionSelection";
@@ -163,59 +163,9 @@ export function displayedGroupSelectionBounds(
   preview: ObjectTransformPreviewState | undefined
 ): { raw?: SelectionBounds; shown?: SelectionBounds } {
   if (!selectionChromeActive || resolvedSelectionObjectIds.length <= 1) return {};
-  const frame = visualSelectionBounds(objects, resolvedSelectionObjectIds);
-  if (!frame) return {};
-  const raw = groupSelectionBoundsWithLabels(frame, objects, resolvedSelectionObjectIds);
+  const raw = visualSelectionBounds(objects, resolvedSelectionObjectIds);
+  if (!raw) return {};
   return { raw, shown: previewedGroupSelectionBounds(raw, resolvedSelectionObjectIds, preview) };
-}
-
-/** Each molecule's selection frame where its atom labels reach past its stored frame, in page axes; null where none do. */
-const moleculeLabelOverhangs = new WeakMap<MoleculeObject, SelectionBounds | null>();
-
-function moleculeLabelOverhang(object: MoleculeObject): SelectionBounds | null {
-  let overhang = moleculeLabelOverhangs.get(object);
-  if (overhang !== undefined) return overhang;
-  const bounds = moleculeSelectionBounds(object);
-  if (bounds === object) {
-    overhang = null;
-  } else {
-    const corners = [
-      { x: bounds.x, y: bounds.y }, { x: bounds.x + bounds.width, y: bounds.y },
-      { x: bounds.x + bounds.width, y: bounds.y + bounds.height }, { x: bounds.x, y: bounds.y + bounds.height }
-    ].map((point) => transformPointForObject(object, point));
-    const minX = Math.min(...corners.map((point) => point.x)), maxX = Math.max(...corners.map((point) => point.x));
-    const minY = Math.min(...corners.map((point) => point.y)), maxY = Math.max(...corners.map((point) => point.y));
-    overhang = { x: minX, y: minY, width: maxX - minX, height: maxY - minY, centerX: (minX + maxX) / 2, centerY: (minY + maxY) / 2 };
-  }
-  moleculeLabelOverhangs.set(object, overhang);
-  return overhang;
-}
-
-/**
- * The group frame as drawn: `frame` (`visualSelectionBounds`) grown to hold the atom labels of the selected
- * molecules that reach past their stored frames, as a single molecule's selection frame does
- * (`moleculeSelectionBounds`, #766). Drawn chrome only: a group rotation or resize takes its centre from
- * `visualSelectionBounds`, so a wide label never moves the pivot. A frame no label reaches past is returned as it is.
- */
-function groupSelectionBoundsWithLabels(
-  frame: SelectionBounds,
-  objects: readonly DocumentObject[],
-  ids: readonly string[]
-): SelectionBounds {
-  const selectedIds = new Set(ids);
-  let minX = frame.x, minY = frame.y, maxX = frame.x + frame.width, maxY = frame.y + frame.height;
-  let grown = false;
-  for (const object of objects) {
-    if (object.type !== "molecule" || !selectedIds.has(object.id) || !isNativeMoleculeGraph(object)) continue;
-    const overhang = moleculeLabelOverhang(object);
-    if (!overhang) continue;
-    if (overhang.x < minX) { minX = overhang.x; grown = true; }
-    if (overhang.y < minY) { minY = overhang.y; grown = true; }
-    if (overhang.x + overhang.width > maxX) { maxX = overhang.x + overhang.width; grown = true; }
-    if (overhang.y + overhang.height > maxY) { maxY = overhang.y + overhang.height; grown = true; }
-  }
-  if (!grown) return frame;
-  return { x: minX, y: minY, width: maxX - minX, height: maxY - minY, centerX: (minX + maxX) / 2, centerY: (minY + maxY) / 2 };
 }
 
 function previewedGroupSelectionBounds(
@@ -299,6 +249,31 @@ export function nativeMoleculeObjectAtPoint(
     }
   }
   return undefined;
+}
+
+/**
+ * The point a molecule's corner resize measures its scale about (`objectResizeScaleFromDrag`). The resize scales the
+ * stored frame, or the selected part's `partBounds`, about its centre; the corner the pointer pressed is drawn on the
+ * selection frame, which reaches past that frame to hold a wide atom label (`moleculeSelectionBounds`, #766). That
+ * centre moved by the drawn corner's offset from the scaled frame's corner measures the pointer's travel from where it
+ * pressed as travel of the scaled frame's corner, so the drawn corner keeps up with the pointer as an unlabeled
+ * molecule's does. With no label past the frame it is the frame's centre.
+ */
+export function moleculeResizeScaleCenter(
+  object: MoleculeObject,
+  corner: ObjectResizeCorner,
+  partBounds?: { x: number; y: number; width: number; height: number },
+  part?: NativeMoleculeTransformableSelectionPart
+): ClientPoint {
+  const frame = partBounds ?? object;
+  const center = { x: frame.x + frame.width / 2, y: frame.y + frame.height / 2 };
+  const drawn = moleculeSelectionBounds(object, frame, partBounds && part ? new Set(nativeSelectionCoveredAtomIds(object, part)) : undefined);
+  if (drawn === frame) return center;
+  const right = corner.endsWith("right"), bottom = corner.startsWith("bottom");
+  const cornerOf = (box: { x: number; y: number; width: number; height: number }) => transformPointForObject(object,
+    { x: right ? box.x + box.width : box.x, y: bottom ? box.y + box.height : box.y });
+  const from = cornerOf(frame), to = cornerOf(drawn);
+  return { x: center.x + to.x - from.x, y: center.y + to.y - from.y };
 }
 
 export function moleculeTransformFrameForSelection(

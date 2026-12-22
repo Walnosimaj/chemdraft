@@ -5,12 +5,11 @@
 
 import {
   adoptDerivedDocument, applyPatch, createCustomPageLayout, createEmptyDocument, cssPxToPageSize, pageLayoutSourceUnit,
-  type Anchor, type ChemDraftDocument, type DocumentObject, type DocumentPage, type GraphicObjectData, type MechanismArrowObject, type MoleculeObject
+  type Anchor, type ChemDraftDocument, type DocumentObject, type GraphicObjectData, type MechanismArrowObject, type MoleculeObject
 } from "@chemdraft/chem-core";
 import {
-  bracketVisualBounds, graphicObjectVisualBounds, measureObjectDepiction, mechanismArrowGeometry, moleculeDrawnBounds,
-  moleculeVisualBoundsForArrangement, objectFrameBoundsForPageFit, tableVisualBoundsForArrangement, textVisualBoundsForPageFit,
-  unionLayoutBounds, visualEffectInkReachPx, type LayoutBounds
+  graphicObjectVisualBounds, mechanismArrowGeometry, moleculeVisualBoundsForArrangement, objectFrameBoundsForPageFit,
+  tableVisualBoundsForArrangement, textVisualBoundsForPageFit, unionLayoutBounds, type LayoutBounds
 } from "@chemdraft/layout-engine";
 import type { PagePoint } from "./shared";
 
@@ -106,29 +105,6 @@ export function pageFitObjectVisualBounds(object: DocumentObject, objects: reado
     : object.type === "text" ? textVisualBoundsForPageFit(object)
     : object.type === "graphic" || object.type === "mechanism-arrow" ? documentObjectVisualBounds(object, objects)
       : object.type === "molecule" ? moleculeVisualBoundsForArrangement(object) : objectFrameBoundsForPageFit(object);
-}
-
-/**
- * Everything an object draws on `page`, in page axes, never less than its page-fit bounds
- * (`pageFitObjectVisualBounds`): a molecule's labels, charges, bond and wedge ink, halos and effects
- * (`moleculeDrawnBounds`); a text box's lines past its box and its glyph ink; a table's overflowing cells; a
- * graphic's art and stroke, its arrowhead ink and a shadow or glow; an arrow's shaft and head ink; a bracket's
- * label; a charge mark's radical dot. What a crop of the object must hold so that nothing drawn is cut off (Copy,
- * Copy As). Other objects are measured by their turned stored frame.
- */
-export function objectDrawnBounds(object: DocumentObject, page: DocumentPage): LayoutBounds {
-  if (object.type === "molecule") return moleculeDrawnBounds(object);
-  const fit = pageFitObjectVisualBounds(object, page.objects);
-  const extra: LayoutBounds[] = [];
-  if (object.type === "bracket") extra.push(bracketVisualBounds(object));
-  if (object.type === "mechanism-arrow" || object.type === "reaction-arrow" || object.type === "text" || object.type === "graphic") {
-    const measured = measureObjectDepiction(page, object)?.bounds;
-    if (measured) extra.push(measured);
-  }
-  const drawn = extra.length ? unionLayoutBounds([fit, ...extra])! : fit;
-  const reach = object.type === "graphic" ? visualEffectInkReachPx(object.style) : 0;
-  return reach > 0 ? { x: drawn.x - reach, y: drawn.y - reach, width: drawn.width + reach * 2, height: drawn.height + reach * 2 }
-    : drawn;
 }
 
 /** Each path node of a graphic, its point and its controls, through `transformPoint`. */

@@ -7,12 +7,11 @@ import {
 } from "./documentWorkflow";
 import { documentObjectCenter } from "./documentWindow/documentLookup";
 import { objectResizeScaleFromDrag } from "./documentWindow/gestures/transformInputMath";
-import {
-  displayedGroupSelectionBounds, moleculeTransformFrameForSelection, visualSelectionBounds
-} from "./documentWindow/selection/pointerPicks";
+import { moleculeResizeScaleCenter, moleculeTransformFrameForSelection } from "./documentWindow/selection/pointerPicks";
 
 // GitHub #766: the selection frame's corners ended in the middle of a CO2Et label: only the handwriting font's
-// labels were held by it. The frame is drawn chrome; resize and rotation never read it.
+// labels were held by it. The frame is drawn chrome: resize and rotation still act about the stored frame, and a
+// corner drag measures its scale so that the drawn corner follows the pointer.
 
 const bond = 30;
 const dx = bond * Math.cos(Math.PI / 6);
@@ -88,20 +87,6 @@ describe("the molecule selection frame holds the selected labels (#766)", () => 
     const molecule = benzyl("m", "C");
     expect(moleculeTransformFrameForSelection(molecule, undefined)).toEqual({ x: 0, y: 0, width: molecule.width, height: molecule.height });
   });
-
-  it("the group frame of a multi-selection holds the labels; its transform centre does not move", () => {
-    const left = benzyl("left"), right = benzyl("right", "CO2Et", 400);
-    const document = documentWith(left, right);
-    const objects = document.pages[0]!.objects;
-    const ids = ["left", "right"];
-    const pivot = visualSelectionBounds(objects, ids)!;
-    const { raw, shown } = displayedGroupSelectionBounds(objects, ids, true, undefined);
-    holds(shown!, labelBox(right, "x"));
-    expect(raw).toBe(shown);
-    // The pivot a group rotation or resize takes (`visualSelectionBounds`) is the stored frames' centre still.
-    expect(pivot.centerX).toBe((left.x + (right.x + right.width)) / 2);
-    expect(shown!.x + shown!.width).toBeGreaterThan(pivot.x + pivot.width);
-  });
 });
 
 describe("resize and rotation are unchanged by a wide label", () => {
@@ -138,5 +123,33 @@ describe("resize and rotation are unchanged by a wide label", () => {
       const distance = Math.hypot(turned[index]![0]! - pivot.x, turned[index]![1]! - pivot.y);
       expect(distance).toBeCloseTo(Math.hypot(x, y), 6);
     });
+  });
+});
+
+describe("a corner drag keeps a labelled frame's corner with the pointer", () => {
+  /** How far the drawn frame's right edge ends behind the pointer after a Shift-drag of `corner` by `travel` px right. */
+  function cornerLag(molecule: MoleculeObject, corner: "top-right" | "bottom-right", travel: number): number {
+    const frame = pageFrame(molecule, moleculeTransformFrameForSelection(molecule, undefined));
+    const press = { x: frame.x + frame.width, y: corner === "bottom-right" ? frame.y + frame.height : frame.y };
+    const pointer = { x: press.x + travel, y: press.y };
+    const scale = objectResizeScaleFromDrag(moleculeResizeScaleCenter(molecule, corner), press, pointer, true);
+    const resized = resizeNativeMoleculeObject(documentWith(molecule), molecule.id, scale).pages[0]!.objects[0] as MoleculeObject;
+    const after = pageFrame(resized, moleculeTransformFrameForSelection(resized, undefined));
+    return pointer.x - (after.x + after.width);
+  }
+
+  it.each(["bottom-right", "top-right"] as const)("phenyl-CH2-CO2Et, %s: as close as the unlabeled molecule's", (corner) => {
+    for (const travel of [20, 80, -20]) {
+      expect(cornerLag(benzyl("m"), corner, travel)).toBeCloseTo(cornerLag(benzyl("m", "C"), corner, travel), 1);
+    }
+  });
+
+  it("a molecule whose labels fit measures about its stored frame's centre, as before", () => {
+    const plain = benzyl("m", "C");
+    expect(moleculeResizeScaleCenter(plain, "bottom-right")).toEqual(documentObjectCenter(plain));
+    // A label on the right moves the measuring centre right for a right corner only.
+    const ester = benzyl("m");
+    expect(moleculeResizeScaleCenter(ester, "top-right").x).toBeGreaterThan(documentObjectCenter(ester).x);
+    expect(moleculeResizeScaleCenter(ester, "top-left").x).toBe(documentObjectCenter(ester).x);
   });
 });

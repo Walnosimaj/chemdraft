@@ -1291,8 +1291,8 @@ import {
 } from "./documentWindow/selection/objectActivation";
 import {
   contextMenuObjectOccupiesPoint, contextMenuSelectionAtPoint, displayedGroupSelectionBounds, groupedDragObjectIdsForPointer,
-  moleculeTransformFrameForSelection, nativeMoleculeObjectAtPoint, parentGroupForDocumentObject, selectableDocumentObjectIdForPointer,
-  selectionChromeConsumesPointerTarget, textObjectAtPoint, visualSelectionBounds
+  moleculeResizeScaleCenter, moleculeTransformFrameForSelection, nativeMoleculeObjectAtPoint, parentGroupForDocumentObject,
+  selectableDocumentObjectIdForPointer, selectionChromeConsumesPointerTarget, textObjectAtPoint, visualSelectionBounds
 } from "./documentWindow/selection/pointerPicks";
 import {
   type EraserMoleculePart, type EraserSweep, applyEraserSweep, eraserSweepInSelectionRect, eraserSweepMoleculePart, eraserSweepStatus,
@@ -24236,7 +24236,9 @@ export function MainWindow({
       target: selectedFragmentTarget,
       corner,
       startDocument: selectedDocument,
-      centerPoint: selectedFragmentBounds ? documentObjectCenter(selectedFragmentBounds) : documentObjectCenter(object),
+      // A molecule scales about its frame's centre; its scale is measured about `moleculeResizeScaleCenter`.
+      centerPoint: object.type === "molecule" ? moleculeResizeScaleCenter(object, corner, selectedFragmentBounds, selectedFragmentTarget)
+        : documentObjectCenter(object),
       startPoint: point,
       startCumulativeScale,
       latestPoint: point,
