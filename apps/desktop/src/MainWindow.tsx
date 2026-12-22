@@ -579,6 +579,7 @@ import {
   applyNativeMoleculeBondOrderTarget,
   applyNativeMoleculeBondOrderValueTarget,
   nativeBondCanBeMadePlain,
+  nativeBondEditStatus,
   applyNativeMoleculeDeleteTarget,
   nativeAtomHasExplicitLabel,
   applyNativeMoleculePartDeleteTargets,
@@ -5669,7 +5670,7 @@ export function MainWindow({
     setHoveredNativeAtom(undefined);
     assignHoveredNativeDeleteTarget(undefined);
     setFreeformNativeBond(undefined);
-    setStatus(madePlain ? "Made bond plain" : "Changed bond order");
+    setStatus(nativeBondEditStatus(selectedDocument, nextDocument, madePlain ? "Made bond plain" : "Changed bond order"));
   }, [assignHoveredNativeDeleteTarget, commitDocumentChange]);
 
   const setHoveredNativeBondOrder = useCallback((order: NativeBondOrderValue) => {
@@ -5715,7 +5716,7 @@ export function MainWindow({
     setHoveredNativeAtom(undefined);
     assignHoveredNativeDeleteTarget(undefined);
     setFreeformNativeBond(undefined);
-    setStatus(madePlain ? "Made bond plain" : `Set hovered bond to ${order}`);
+    setStatus(nativeBondEditStatus(selectedDocument, nextDocument, madePlain ? "Made bond plain" : `Set hovered bond to ${order}`));
   }, [assignHoveredNativeDeleteTarget, commitDocumentChange, selectedNativeMoleculePart]);
 
   const setHoveredNativeBondDisplayStyle = useCallback((bondStyle: NativeBondDisplayStyle) => {
@@ -5751,11 +5752,11 @@ export function MainWindow({
     setHoveredNativeAtom(undefined);
     assignHoveredNativeDeleteTarget(undefined);
     setFreeformNativeBond(undefined);
-    setStatus(reverses
+    setStatus(nativeBondEditStatus(selectedDocument, nextDocument, reverses
       ? `Reversed hovered ${bondStyle} bond: its narrow end moved to the other atom`
       : bondStyle === "dashed"
         ? "Set hovered bond to dashed (dative): no covalent valence on either atom"
-        : `Set hovered bond display to ${bondStyle}`);
+        : `Set hovered bond display to ${bondStyle}`));
   }, [assignHoveredNativeDeleteTarget, commitDocumentChange, selectedNativeMoleculePart]);
 
   const setHoveredNativeAtomElement = useCallback((element: NativeHotkeyElement) => {
@@ -18715,13 +18716,13 @@ export function MainWindow({
     setHoveredNativeAtom(undefined);
     setFreeformNativeBond(undefined);
     setNativeDoubleBondSidePreview(undefined);
-    setStatus(nextDocument === currentDocument
+    setStatus(nativeBondEditStatus(currentDocument, nextDocument, nextDocument === currentDocument
       ? `${nativeBondToolStatusLabel(bondStyle)} already applied`
       : reverses
         ? `Reversed ${nativeBondToolStatusLabel(bondStyle)}: its narrow end moved to the other atom`
         : bondStyle === "dashed"
         ? "Set bond to dashed (dative): no covalent valence on either atom"
-        : `Applied ${nativeBondToolStatusLabel(bondStyle)} style`);
+        : `Applied ${nativeBondToolStatusLabel(bondStyle)} style`));
   }, [commitDocumentChange]);
 
   const applyChargeDocumentAtPoint = useCallback((spec: NativeElectronMarkSpec, point: ClientPoint) => {
@@ -23177,7 +23178,8 @@ export function MainWindow({
       setHoveredNativeAtom(undefined);
       assignHoveredNativeDeleteTarget(undefined);
       setFreeformNativeBond(undefined);
-      setStatus(activeNativeBondStereo ? "Set double bond to E/Z unspecified" : `Set bond to ${activeNativeBondOrder}`);
+      setStatus(nativeBondEditStatus(selectedDocument, nextDocument,
+        activeNativeBondStereo ? "Set double bond to E/Z unspecified" : `Set bond to ${activeNativeBondOrder}`));
       return;
     }
 

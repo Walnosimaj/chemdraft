@@ -2,15 +2,17 @@ import { nativeAtomValidationState } from "@chemdraft/document-workflow-core";
 import { describe, expect, it } from "vitest";
 import { Molecule } from "openchemlib";
 import { exportDocumentToCdxml, openChemDraftPayload } from "@chemdraft/cdx-compat";
-import { applyPatches, moleculeToMolfileV2000, undo, type ChemDraftDocument, type MoleculeObject } from "@chemdraft/chem-core";
+import { applyPatches, isDativeBond, moleculeToMolfileV2000, undo, type ChemDraftDocument, type MoleculeObject } from "@chemdraft/chem-core";
 import { parseMolfileGraph } from "@chemdraft/clipboard-adapter";
 import { depictSmiles2D, perceiveDoubleBondStereoFromMolfile, perceiveStereoCentersFromMolfile } from "@chemdraft/ocl-adapter";
 import { bondDrawingToolCommandId } from "./commands";
 import { doubleBondGestureCycle } from "./doubleBondCycle";
 import { applyMoleculeBondStereo, nativeBondStereoForToolCommand } from "./documentWorkflow";
 import {
-  applyFreeformSingleBondToolAtPoint, applyNativeBondDisplayStyleTarget, applyNativeMoleculeBondOrderTarget, applyNativeMoleculeBondOrderValueTarget, applySingleBondToolAtPoint,
-  createPhase4Document, getSelectedMolecule, nativeBondOrderForToolCommand, nativeBondOrderTargetRefusal,
+  applyFreeformSingleBondToolAtPoint, applyNativeAtomElementTarget, applyNativeBondDisplayStyleTarget,
+  applyNativeMoleculeBondOrderTarget, applyNativeMoleculeBondOrderValueTarget,
+  applySingleBondToolAtPoint, createPhase4Document, getSelectedMolecule, nativeBondEditStatus,
+  nativeBondOrderForToolCommand, nativeBondOrderTargetRefusal,
   nativeBondStyleForToolCommand, createNativeSavePayload, insertNativeMolfileMolecule, normalizeCommittedDocument, openNativeDocument,
   stereoPerceptionMolfile, type NativeBondOrderTarget
 } from "./documentWorkflow";
@@ -231,7 +233,7 @@ describe("multiple bond tool warnings and format guards", () => {
     expect(nativeBondOrderTargetRefusal(document, target, "double")).toBeUndefined();
   });
 
-  it("tells an unchanged bond from a refused one, and refuses a dashed (dative) bond like order cycling", () => {
+  it("tells an unchanged bond from a refused one and allows an ordinary order on a dashed bond", () => {
     const single = applySingleBondToolAtPoint(createPhase4Document("Same"), { x: 300, y: 300 });
     const molecule = getSelectedMolecule(single)!;
     const target = bondTarget(molecule.id, molecule.bonds[0]);
@@ -241,8 +243,9 @@ describe("multiple bond tool warnings and format guards", () => {
     const dashed = applySingleBondToolAtPoint(createPhase4Document("Dative"), { x: 300, y: 300 }, { bondStyle: "dashed" });
     const dative = getSelectedMolecule(dashed)!;
     const dashedTarget = bondTarget(dative.id, dative.bonds[0]);
-    expect(applyNativeMoleculeBondOrderValueTarget(dashed, dashedTarget, "double")).toBe(dashed);
-    expect(nativeBondOrderTargetRefusal(dashed, dashedTarget, "double")).toMatch(/dashed \(dative\) bond stays single/);
+    expect(nativeBondOrderTargetRefusal(dashed, dashedTarget, "double")).toBeUndefined();
+    expect(getSelectedMolecule(applyNativeMoleculeBondOrderValueTarget(dashed, dashedTarget, "double"))!.bonds[0])
+      .toMatchObject({ order: "double" });
   });
 
   it("grows multiple bonds past valence at a hypovalent literal atom and keeps its warning", () => {
@@ -463,5 +466,217 @@ describe("raising a wedged or hashed bond to double or triple", () => {
       expect(bondIn(current, neighbourBondId)).toEqual(originalNeighbour);
     }
     expect(seen).toEqual(["single", "double", "triple", "single"]);
+  });
+});
+
+describe("converting a dashed bond to an ordinary bond", () => {
+  type Route = "hotkey 1" | "hotkey 2" | "hotkey 3" | "Double Bond tool" | "Triple Bond tool" |
+    "either-double Bond tool" | "Bond-tool click cycle";
+
+  function ammoniaBorane(reverse = false) {
+    let document = applySingleBondToolAtPoint(createPhase4Document("Ammonia borane"), { x: 260, y: 260 });
+    for (const [index, element] of [[0, "N"], [1, "B"]] as const) {
+      const molecule = getSelectedMolecule(document)!;
+      document = applyNativeAtomElementTarget(document, {
+        objectId: molecule.id, kind: "atom", atomId: molecule.atoms[index]!.id, distanceToPointer: 0
+      }, element);
+    }
+    let molecule = getSelectedMolecule(document)!;
+    const bond = molecule.bonds[0]!;
+    if (reverse) {
+      document = applyPatches(document, [{ op: "updateObject", objectId: molecule.id, changes: {
+        bonds: [{ ...bond, fromAtomId: bond.toAtomId, toAtomId: bond.fromAtomId }]
+      } }]);
+      molecule = getSelectedMolecule(document)!;
+    }
+    const directed = getSelectedMolecule(document)!.bonds[0]!;
+    const target = bondTarget(molecule.id, directed);
+    document = applyNativeBondDisplayStyleTarget(document, target, "dashed");
+    expect(getSelectedMolecule(document)!.chemistry?.formula).toBe("BH6N");
+    return { document, target };
+  }
+
+  function applyRoute(route: Route, document: ChemDraftDocument, target: NativeBondOrderTarget) {
+    switch (route) {
+      case "hotkey 1": return applyNativeMoleculeBondOrderValueTarget(document, target, "single");
+      case "hotkey 2":
+      case "Double Bond tool": return applyNativeMoleculeBondOrderValueTarget(document, target, "double");
+      case "hotkey 3":
+      case "Triple Bond tool": return applyNativeMoleculeBondOrderValueTarget(document, target, "triple");
+      case "either-double Bond tool": return applyNativeMoleculeBondOrderValueTarget(document, target, "double", "either");
+      case "Bond-tool click cycle": return applyNativeMoleculeBondOrderTarget(document, target);
+    }
+  }
+
+  it.each([
+    "hotkey 1", "hotkey 2", "hotkey 3", "Double Bond tool", "Triple Bond tool", "either-double Bond tool", "Bond-tool click cycle"
+  ] as const)("%s changes H3N-BH3 drawn in both directions and undoes exactly", route => {
+    for (const reverse of [false, true]) {
+      const { document, target } = ammoniaBorane(reverse);
+      const before = getSelectedMolecule(document)!;
+      const originalBond = before.bonds[0]!;
+      const changed = applyRoute(route, document, target);
+      const after = getSelectedMolecule(changed)!;
+      const bond = after.bonds[0]!;
+      const expectedOrder = route === "hotkey 1" || route === "Bond-tool click cycle"
+        ? "single"
+        : route === "hotkey 3" || route === "Triple Bond tool" ? "triple" : "double";
+      expect(bond.order, `${route}, reverse=${reverse}`).toBe(expectedOrder);
+      expect(bond.display?.bondStyle).toBeUndefined();
+      expect(isDativeBond(bond)).toBe(false);
+      expect([bond.fromAtomId, bond.toAtomId]).toEqual([originalBond.fromAtomId, originalBond.toAtomId]);
+      expect(bond.stereo).toBe(route === "either-double Bond tool" ? "either" : undefined);
+      expect(after.atoms).toEqual(before.atoms);
+      expect(after.chemistry?.totalCharge).toBe(0);
+      if (expectedOrder === "single") expect(after.chemistry?.formula).toBe("BH4N");
+      expect(undo({ past: [document], present: changed, future: [] }).present).toBe(document);
+    }
+  });
+
+  it.each(["double", "triple"] as const)("still refuses to apply dashed style to a %s bond", order => {
+    const document = applySingleBondToolAtPoint(createPhase4Document("Reverse guard"), { x: 260, y: 260 }, { bondOrder: order });
+    const molecule = getSelectedMolecule(document)!;
+    const target = bondTarget(molecule.id, molecule.bonds[0]!);
+    expect(applyNativeBondDisplayStyleTarget(document, target, "dashed")).toBe(document);
+  });
+
+  it.each(["wedge", "hashed", "bold", "wavy"] as const)("announces the formula change on the existing %s route", bondStyle => {
+    const { document, target } = ammoniaBorane();
+    const changed = applyNativeBondDisplayStyleTarget(document, target, bondStyle);
+    expect(nativeBondEditStatus(document, changed, `Applied ${bondStyle} style`)).toBe(
+      `Applied ${bondStyle} style. The formula changed from BH6N to BH4N because a dashed bond doesn't count toward valence.`
+    );
+  });
+
+  it("announces the formula change on a new order route", () => {
+    const { document, target } = ammoniaBorane();
+    const changed = applyNativeMoleculeBondOrderValueTarget(document, target, "single");
+    expect(nativeBondEditStatus(document, changed, "Changed to a single bond")).toBe(
+      "Changed to a single bond. The formula changed from BH6N to BH4N because a dashed bond doesn't count toward valence."
+    );
+  });
+
+  it("derives both formulas when the cached formula is missing", () => {
+    const fixture = ammoniaBorane();
+    const molecule = getSelectedMolecule(fixture.document)!;
+    const document = applyPatches(fixture.document, [{ op: "updateObject", objectId: molecule.id, changes: {
+      chemistry: { ...molecule.chemistry!, formula: undefined }
+    } }]);
+    const changed = applyNativeMoleculeBondOrderValueTarget(document, fixture.target, "single");
+    expect(getSelectedMolecule(changed)!.bonds[0]!.display?.bondStyle).toBeUndefined();
+    expect(nativeBondEditStatus(document, changed, "Made bond plain")).toBe(
+      "Made bond plain. The formula changed from BH6N to BH4N because a dashed bond doesn't count toward valence."
+    );
+  });
+
+  it("derives both formulas instead of trusting a stale cached formula", () => {
+    const fixture = ammoniaBorane();
+    const molecule = getSelectedMolecule(fixture.document)!;
+    const document = applyPatches(fixture.document, [{ op: "updateObject", objectId: molecule.id, changes: {
+      chemistry: { ...molecule.chemistry!, formula: "BH4N" }
+    } }]);
+    const changed = applyNativeMoleculeBondOrderValueTarget(document, fixture.target, "single");
+    expect(nativeBondEditStatus(document, changed, "Made bond plain")).toBe(
+      "Made bond plain. The formula changed from BH6N to BH4N because a dashed bond doesn't count toward valence."
+    );
+  });
+
+  it("derives both formulas for a molecule imported through the CDXML reader", () => {
+    const document = openChemDraftPayload(`<CDXML><page id="1"><fragment id="2">
+      <n id="n" p="260 260" Element="7"/><n id="b" p="300 260" Element="5"/>
+      <b id="nb" B="n" E="b" Order="dative"/>
+    </fragment></page></CDXML>`).document!;
+    const molecule = document.pages[0]!.objects.find((object): object is MoleculeObject => object.type === "molecule")!;
+    expect(molecule.chemistry?.formula).toBeUndefined();
+    const target = bondTarget(molecule.id, molecule.bonds[0]!);
+    const changed = applyNativeMoleculeBondOrderValueTarget(document, target, "single");
+    const after = changed.pages[0]!.objects.find((object): object is MoleculeObject => object.id === molecule.id)!;
+    expect(after.chemistry?.formula).toBe("BH4N");
+    expect(nativeBondEditStatus(document, changed, "Made bond plain")).toBe(
+      "Made bond plain. The formula changed from BH6N to BH4N because a dashed bond doesn't count toward valence."
+    );
+  });
+
+  it("says hydrogens may have changed when the graph's formula is unavailable", () => {
+    const fixture = ammoniaBorane();
+    const molecule = getSelectedMolecule(fixture.document)!;
+    const extraAtom = { ...molecule.atoms[1]!, id: "formula-unavailable-carbon", element: "C", x: 340, y: 260 };
+    const document = applyPatches(fixture.document, [{ op: "updateObject", objectId: molecule.id, changes: {
+      atoms: [...molecule.atoms, extraAtom],
+      bonds: [...molecule.bonds, {
+        id: "formula-unavailable-bond", fromAtomId: molecule.atoms[1]!.id, toAtomId: extraAtom.id, order: "unknown" as const
+      }]
+    } }]);
+    const changed = applyNativeMoleculeBondOrderValueTarget(document, fixture.target, "single");
+    expect(getSelectedMolecule(changed)!.bonds[0]!.display?.bondStyle).toBeUndefined();
+    expect(getSelectedMolecule(changed)!.chemistry?.formula).toBeUndefined();
+    expect(nativeBondEditStatus(document, changed, "Made bond plain")).toBe(
+      "Made bond plain. Hydrogens may have changed because a dashed bond doesn't count toward valence."
+    );
+  });
+
+  it("leaves charges, isotopes and radicals untouched", () => {
+    const fixture = ammoniaBorane();
+    const molecule = getSelectedMolecule(fixture.document)!;
+    const document = applyPatches(fixture.document, [{ op: "updateObject", objectId: molecule.id, changes: {
+      atoms: molecule.atoms.map((atom, index) => ({
+        ...atom,
+        formalCharge: index === 0 ? 1 : -1,
+        isotope: index === 0 ? 15 : 11,
+        markRadicals: index === 0 ? 1 : 2
+      }))
+    } }]);
+    const before = getSelectedMolecule(document)!;
+    const changed = applyNativeMoleculeBondOrderValueTarget(document, fixture.target, "single");
+    const after = getSelectedMolecule(changed)!;
+    expect(after.atoms).toEqual(before.atoms);
+    expect(after.chemistry?.totalCharge).toBe(before.chemistry?.totalCharge);
+    expect(after.chemistry?.radicalCount).toBe(3);
+  });
+
+  it("keeps hydrogen counts typed into literal labels and adds no formula notice", () => {
+    const fixture = ammoniaBorane();
+    const molecule = getSelectedMolecule(fixture.document)!;
+    const document = applyPatches(fixture.document, [{ op: "updateObject", objectId: molecule.id, changes: {
+      atoms: molecule.atoms.map((atom, index) => ({
+        ...atom, element: index === 0 ? "NH3" : "BH3", labelLiteral: true
+      }))
+    } }]);
+    const before = getSelectedMolecule(document)!;
+    const changed = applyNativeMoleculeBondOrderValueTarget(document, fixture.target, "single");
+    const after = getSelectedMolecule(changed)!;
+    expect(after.atoms).toEqual(before.atoms);
+    expect(after.chemistry?.formula).toBe("BH6N");
+    expect(nativeBondEditStatus(document, changed, "Made bond plain")).toBe("Made bond plain");
+  });
+
+  it.each([
+    "hotkey 1", "hotkey 2", "hotkey 3", "Double Bond tool", "Triple Bond tool", "either-double Bond tool", "Bond-tool click cycle"
+  ] as const)("%s changes only the requested dashed bond to a metal", route => {
+    let document = applySingleBondToolAtPoint(createPhase4Document("Metal complex"), { x: 260, y: 260 });
+    document = applySingleBondToolAtPoint(document, getSelectedMolecule(document)!.atoms[1]!);
+    for (const [index, element] of [[0, "N"], [1, "Fe"]] as const) {
+      const molecule = getSelectedMolecule(document)!;
+      document = applyNativeAtomElementTarget(document, {
+        objectId: molecule.id, kind: "atom", atomId: molecule.atoms[index]!.id, distanceToPointer: 0
+      }, element);
+    }
+    const molecule = getSelectedMolecule(document)!;
+    const target = bondTarget(molecule.id, molecule.bonds[0]!);
+    document = applyNativeBondDisplayStyleTarget(document, target, "dashed");
+    const dashed = getSelectedMolecule(document)!;
+    document = applyPatches(document, [{ op: "updateObject", objectId: dashed.id, changes: {
+      atoms: dashed.atoms.map((atom, index) => ({ ...atom, formalCharge: index === 0 ? 1 : index === 1 ? -1 : 0 }))
+    } }]);
+    const before = getSelectedMolecule(document)!;
+    const after = getSelectedMolecule(applyRoute(route, document, target))!;
+    const expectedOrder = route === "hotkey 1" || route === "Bond-tool click cycle"
+      ? "single"
+      : route === "hotkey 3" || route === "Triple Bond tool" ? "triple" : "double";
+    expect(after.bonds[0]).toMatchObject({ order: expectedOrder });
+    expect(after.bonds[0]!.display?.bondStyle).toBeUndefined();
+    expect(after.bonds[1]).toEqual(before.bonds[1]);
+    expect(after.atoms).toEqual(before.atoms);
+    expect(after.chemistry?.totalCharge).toBe(before.chemistry?.totalCharge);
   });
 });

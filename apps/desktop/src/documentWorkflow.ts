@@ -11475,10 +11475,41 @@ export function applyNativeMoleculeBondOrderValueTarget(
   );
 }
 
-/** Single-order edits clear only the explicitly authored single-bond stereo display. */
+/** Single-order edits clear explicitly authored stereo and dative displays. */
 export function nativeBondCanBeMadePlain(bond: MoleculeBond | undefined): boolean {
   return bond?.order === "single" &&
-    (bond.display?.bondStyle === "wedge" || bond.display?.bondStyle === "hashed" || bond.display?.bondStyle === "wavy");
+    (bond.display?.bondStyle === "wedge" || bond.display?.bondStyle === "hashed" ||
+      bond.display?.bondStyle === "wavy" || bond.display?.bondStyle === "dashed");
+}
+
+export function nativeBondEditStatus(
+  beforeDocument: ChemDraftDocument,
+  afterDocument: ChemDraftDocument,
+  status: string
+): string {
+  const changes: { before?: string; after?: string }[] = [];
+  for (const beforePage of beforeDocument.pages) {
+    const afterPage = afterDocument.pages.find(page => page.id === beforePage.id);
+    for (const beforeObject of beforePage.objects) {
+      if (beforeObject.type !== "molecule") continue;
+      const afterObject = afterPage?.objects.find(object => object.id === beforeObject.id && object.type === "molecule");
+      if (afterObject?.type !== "molecule") continue;
+      const unDashed = beforeObject.bonds.some(beforeBond => isDativeBond(beforeBond) &&
+        afterObject.bonds.some(afterBond => afterBond.id === beforeBond.id && !isDativeBond(afterBond)));
+      if (unDashed) changes.push({
+        before: refreshNativeSingleBondGraph(beforeObject, beforeObject.atoms, beforeObject.bonds).chemistry?.formula,
+        after: refreshNativeSingleBondGraph(afterObject, afterObject.atoms, afterObject.bonds).chemistry?.formula
+      });
+    }
+  }
+  if (changes.length === 0) return status;
+  if (changes.some(change => !change.before || !change.after)) {
+    return `${status}. Hydrogens may have changed because a dashed bond doesn't count toward valence.`;
+  }
+  const changed = changes.filter(change => change.before !== change.after);
+  if (changed.length === 0) return status;
+  const formulas = changed.map(change => `${change.before} to ${change.after}`).join("; ");
+  return `${status}. ${changed.length === 1 ? "The formula changed" : "The formulas changed"} from ${formulas} because a dashed bond doesn't count toward valence.`;
 }
 
 function nativeBondWithoutStereoDisplay(bond: MoleculeBond): MoleculeBond {
@@ -25836,13 +25867,15 @@ function nextNativeBondOrder(molecule: MoleculeObject, bond: MoleculeBond): Mole
 /**
  * Wedge, hashed wedge and wavy describe a stereocentre at a single bond's narrow end; on a double
  * or triple bond they mean nothing, and keeping them would draw a wedge beside a line and bring the
- * old stereocentre back when the bond returns to single. Bold and dashed are line styles, kept here.
+ * old stereocentre back when the bond returns to single. Bold is a line style and stays. An explicit
+ * ordinary-order request removes dashed, whose single-bond dative meaning includes its direction.
  */
 function nativeBondStyleSurvivesOrder(
   bondStyle: NativeBondDisplayStyle | undefined,
   order: MoleculeBond["order"]
 ): boolean {
-  return order === "single" || (bondStyle !== "wedge" && bondStyle !== "hashed" && bondStyle !== "wavy");
+  return bondStyle !== "dashed" &&
+    (order === "single" || (bondStyle !== "wedge" && bondStyle !== "hashed" && bondStyle !== "wavy"));
 }
 
 /** Drawing and order edits only; imported, pasted and opened bonds keep their own display data. */
@@ -25945,13 +25978,6 @@ function nativeBondOrderRefusalReason(
       return `${atom.element} is not a plain element, so its bond order is left alone`;
     }
   }
-  // The dashed style is the dative style, and dative means single: the dashed tool refuses a
-  // double or triple bond for that reason, so a dashed bond may not be raised past single
-  // either — a "dashed double" would draw as a dative bond and export as a covalent double.
-  if (bond.display?.bondStyle === "dashed" && !isDativeBond({ ...bond, order })) {
-    return `a dashed (dative) bond stays single, not ${order}`;
-  }
-
   return undefined;
 }
 
