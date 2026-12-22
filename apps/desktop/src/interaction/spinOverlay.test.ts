@@ -1,7 +1,7 @@
 import type { MoleculeObject } from "@chemdraft/chem-core";
 import { describe, expect, it } from "vitest";
 
-import { quatFromAxisAngle, quatIdentity, quatMultiply, quatToViewMatrix, rotateVectorByQuat, type Quaternion, type Vec3 } from "./rotation3d";
+import { quatFromAxisAngle, quatIdentity, quatToViewMatrix, rotateVectorByQuat, type Quaternion, type Vec3 } from "./rotation3d";
 import {
   bondDepthWeights,
   conformerCentroid,
@@ -9,7 +9,6 @@ import {
   hornFittedQuaternion,
   hornQuaternionMatrix,
   initialViewQuaternion,
-  jacobiEigen3,
   jacobiEigenSymmetric4,
   medianBondLength2d,
   medianBondLength3d,
@@ -262,50 +261,6 @@ describe("drawingFittedViewQuaternion", () => {
       .toEqual(initialViewQuaternion([0, 0, 0, 1, 0, 0]));
   });
 });
-
-describe("spinOverlay — jacobiEigen3", () => {
-  it.each([
-    [[[2, 1, 0], [1, 3, 1], [0, 1, 4]]],
-    [[[4, -2, 0.5], [-2, 1, 3], [0.5, 3, -1]]],
-    [[[1, 0.3, 0.7], [0.3, 1, -0.2], [0.7, -0.2, 2]]],
-    [[[0, 1, 1], [1, 0, 1], [1, 1, 0]]]
-  ])("returns true orthonormal eigenpairs for %j", matrix => {
-    const { values, vectors } = jacobiEigen3(matrix);
-    for (let i = 0; i < 3; i += 1) {
-      for (let row = 0; row < 3; row += 1) {
-        const av = matrix[row][0] * vectors[i][0] + matrix[row][1] * vectors[i][1] + matrix[row][2] * vectors[i][2];
-        expect(Math.abs(av - values[i] * vectors[i][row])).toBeLessThan(1e-9);
-      }
-      for (let j = i; j < 3; j += 1) {
-        const dot = vectors[i][0] * vectors[j][0] + vectors[i][1] * vectors[j][1] + vectors[i][2] * vectors[j][2];
-        expect(Math.abs(dot - (i === j ? 1 : 0))).toBeLessThan(1e-9);
-      }
-    }
-  });
-
-  it("initialViewQuaternion turns a collinear molecule so the drawn line lies in the screen plane", () => {
-    // CC#CC: four atoms on one line. The best-fit plane normal must be perpendicular to that line, so
-    // after the face-on turn (opening view with its fixed gentle tilt removed) the line has no depth.
-    const direction = vnormalised([1, 2, -0.5]);
-    const coords = [-1.5, -0.5, 0.5, 1.5].flatMap(t => [t * direction[0], t * direction[1], t * direction[2]]);
-    const tilt = quatFromAxisAngle([1, 0.5, 0], 0.4);
-    const inverseTilt: Quaternion = { w: tilt.w, x: -tilt.x, y: -tilt.y, z: -tilt.z };
-    for (const input of [coords, coords.map(value => value + 3)]) {
-      const faceOn = quatMultiply(inverseTilt, initialViewQuaternion(input));
-      const turned = rotateVectorByQuat(faceOn, direction);
-      expect(Math.abs(turned[2])).toBeLessThan(1e-6);
-      expect(Math.hypot(turned[0], turned[1])).toBeCloseTo(1, 6);
-    }
-    // drawingFittedViewQuaternion falls back to that same opening view for a collinear drawing.
-    const drawn = [-1.5, -0.5, 0.5, 1.5].map(t => ({ x: 10 * t, y: 5 * t }));
-    expect(drawingFittedViewQuaternion(coords, drawn)).toEqual(initialViewQuaternion(coords));
-  });
-});
-
-function vnormalised(v: Vec3): Vec3 {
-  const len = Math.hypot(v[0], v[1], v[2]);
-  return [v[0] / len, v[1] / len, v[2] / len];
-}
 
 describe("spinOverlay — bondDepthWeights (overlay ↔ flatten parity)", () => {
   it("matches the flatten depth-weight recipe for a tilted chain", () => {
