@@ -1368,7 +1368,8 @@ export function isMarkupType(type: string): boolean {
 }
 
 function isMolfileMarkupType(type: string): boolean {
-  return isMarkupType(type) || type.trim().toLowerCase().split(";", 1)[0] === "text/richtext";
+  const normalized = type.trim().toLowerCase().split(";", 1)[0];
+  return isMarkupType(type) || normalized === "text/richtext" || normalized === "text/markdown" || normalized === "text/x-markdown";
 }
 
 export function isVectorArtworkType(type: string): boolean {
