@@ -3470,8 +3470,9 @@ function incidentBondsByAtomId(bonds: readonly CoreMoleculeBond[]): ReadonlyMap<
  *   between neighbouring lines wider than a half turn, where their ends leave a notch, the quadrilateral from the atom
  *   to the two outer corners and the miter point where their outer edges meet (where unequal widths, Spin 3D depth
  *   weights, put that point ahead of one line's end, on its edge, the triangle to it and the other line's corner);
- *   where the lines meet at under 30 degrees, the triangle to the two corners: a bevel. A square cap's own ink
- *   already covers what a miter adds at a wide bend.
+ *   where the lines meet at under 30 degrees, or that point stands past a line's first half-width or farther behind
+ *   than a 30-degree miter (unequal lines nearly straight), the triangle to the two corners: a bevel. A square
+ *   cap's own ink already covers what a miter adds at a wide bend.
  * - Round caps (every line): a disc of exactly half the widest line's width, the round join their caps already make,
  *   so nothing stands past their round outline (through r17 the disc was 8% larger). Next to a round-capped line among
  *   others, a notch is bevelled.
@@ -3573,15 +3574,20 @@ function carbonJunctionJoin(
       firstCorner, { x: firstCorner.x + first.unit.x, y: firstCorner.y + first.unit.y },
       secondCorner, { x: secondCorner.x + second.unit.x, y: secondCorner.y + second.unit.y }
     ) : null;
-    if (!point) {
+    const firstAlong = point ? (point.x - firstCorner.x) * first.unit.x + (point.y - firstCorner.y) * first.unit.y : 0;
+    const secondAlong = point ? (point.x - secondCorner.x) * second.unit.x + (point.y - secondCorner.y) * second.unit.y : 0;
+    // Unequal lines meeting nearly straight have nearly parallel outer edges meeting far off the page. The miter is
+    // kept only within each line's first half-width ahead of its end and, behind, no farther than one at 30 degrees;
+    // otherwise the bevel, which shrinks to nothing as the lines come straight, so nothing jumps there.
+    if (!point || firstAlong > first.reach + 1e-9 || secondAlong > second.reach + 1e-9 ||
+      Math.hypot(point.x - atom.x, point.y - atom.y) >
+        Math.max(first.half, second.half) / Math.sin(minimumMiterAngle / 2) * (1 + 1e-9)) {
       pieces.push([centre, firstCorner, secondCorner]);
       return;
     }
     // Where the outer edges meet: behind both lines' ends at equal widths. At unequal widths it may lie ahead of one
     // line's end, on that line's own edge, the other's outer corner standing past it: the notch is then the triangle
     // to that point and the other's corner, the rest of it already that line's ink.
-    const firstAlong = (point.x - firstCorner.x) * first.unit.x + (point.y - firstCorner.y) * first.unit.y;
-    const secondAlong = (point.x - secondCorner.x) * second.unit.x + (point.y - secondCorner.y) * second.unit.y;
     if (firstAlong <= 1e-9 && secondAlong <= 1e-9) pieces.push([centre, firstCorner, point, secondCorner]);
     else if (firstAlong <= 1e-9) pieces.push([centre, firstCorner, point]);
     else if (secondAlong <= 1e-9) pieces.push([centre, point, secondCorner]);
