@@ -486,8 +486,8 @@ const A4 = [
 
 const A5 = [
   "MainWindow.tsx: MainWindow > parkedTabStore > write: whole snapshot",
-  "MainWindow.tsx: MainWindow > snapshotDocumentTab: history",
   "MainWindow.tsx: MainWindow > setTabStatus: fields",
+  "MainWindow.tsx: MainWindow > snapshotDocumentTab: history",
   "MainWindow.tsx: MainWindow > restore: history",
   "MainWindow.tsx: MainWindow > updateUnrestoredTabNotices: fields",
   "MainWindow.tsx: MainWindow > saveDocumentTabById > finishSave: fields"
@@ -688,9 +688,9 @@ describe("each assertion fails on a planted bypass", () => {
     );
     expect(snapshotMapWrites(files)).toEqual([
       "MainWindow.tsx: MainWindow > parkedTabStore > write: whole snapshot",
+      "MainWindow.tsx: MainWindow > setTabStatus: fields",
       "MainWindow.tsx: MainWindow > snapshotDocumentTab: history",
       "MainWindow.tsx: MainWindow > refreshAtomProblemRef.current: history",
-      "MainWindow.tsx: MainWindow > setTabStatus: fields",
       "MainWindow.tsx: MainWindow > restore: history",
       "MainWindow.tsx: MainWindow > updateUnrestoredTabNotices: fields",
       "MainWindow.tsx: MainWindow > saveDocumentTabById > finishSave: fields"
@@ -796,9 +796,9 @@ describe("each assertion fails on a planted bypass", () => {
     );
     expect(snapshotMapWrites(files)).toEqual([
       "MainWindow.tsx: MainWindow > parkedTabStore > write: whole snapshot",
+      "MainWindow.tsx: MainWindow > setTabStatus: fields",
       "MainWindow.tsx: MainWindow > snapshotDocumentTab: history",
       "MainWindow.tsx: MainWindow > refreshAtomProblemRef.current: history",
-      "MainWindow.tsx: MainWindow > setTabStatus: fields",
       "MainWindow.tsx: MainWindow > restore: history",
       "MainWindow.tsx: MainWindow > updateUnrestoredTabNotices: fields",
       "MainWindow.tsx: MainWindow > saveDocumentTabById > finishSave: fields"
