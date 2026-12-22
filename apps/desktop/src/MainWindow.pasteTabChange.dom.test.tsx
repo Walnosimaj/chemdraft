@@ -16,6 +16,8 @@ vi.mock("./rdkitWasmLoader", () => ({ registerRdkitWasmLoader: vi.fn() }));
 
 const CANCELED = "Paste canceled: you changed tabs. Paste again.";
 const PROGRESS = /Drawing the pasted SMILES|Parsing SMILES list/;
+// Allow time for the initial RDKit load in CI.
+const WAIT_FOR_TIMEOUT = 10_000;
 type DepictionResult = Awaited<ReturnType<typeof depictionClient.depictSmilesOffThread>>;
 type TabState = { document: ChemDraftDocument; canUndo: boolean; canRedo: boolean };
 
@@ -72,7 +74,7 @@ async function startPaste(host: SessionHost, text: string, menu = false) {
     });
     await host.command("clipboard.paste");
   } else await dispatchPaste(text);
-  await vi.waitFor(() => expect(depictionClient.depictSmilesOffThread).toHaveBeenCalled());
+  await vi.waitFor(() => expect(depictionClient.depictSmilesOffThread).toHaveBeenCalled(), { timeout: WAIT_FOR_TIMEOUT });
 }
 
 async function clickTab(host: SessionHost, id: string) {
@@ -87,7 +89,7 @@ async function finishCanceledPaste(host: SessionHost, initial: TabState, otherId
   await vi.waitFor(async () => {
     await act(async () => { await Promise.resolve(); });
     expect(host.status()).toBe(CANCELED);
-  });
+  }, { timeout: WAIT_FOR_TIMEOUT });
   await expectTab(host, "initial", initial);
   // The tab where the paste started shows the cancel, never its progress text saved at the switch.
   expect(host.status()).toBe(CANCELED);
@@ -113,7 +115,7 @@ describe("paste after a document tab change", () => {
       await act(async () => { pending.resolve(depiction("CCO")); await pending.promise; });
       await finishCanceledPaste(host, initial, otherId, other);
     });
-  }, 20_000);
+  }, 40_000);
 
   it("cancels a single SMILES after clicking an existing tab", async () => {
     await mount(async host => {
@@ -129,7 +131,7 @@ describe("paste after a document tab change", () => {
       await act(async () => { pending.resolve(depiction("CCO")); await pending.promise; });
       await finishCanceledPaste(host, initial, otherId, other);
     });
-  }, 20_000);
+  }, 40_000);
 
   it("pastes normally after returning to the original tab before depiction resolves", async () => {
     await mount(async host => {
@@ -147,7 +149,7 @@ describe("paste after a document tab change", () => {
       await vi.waitFor(async () => {
         await act(async () => { await Promise.resolve(); });
         expect(host.status()).toContain("Pasted SMILES structure");
-      });
+      }, { timeout: WAIT_FOR_TIMEOUT });
       expect(host.document().pages[0]!.objects.filter(object => object.type === "molecule")).toHaveLength(1);
       expect(host.canUndo()).toBe(true);
       await expectTab(host, otherId, other);
@@ -155,7 +157,7 @@ describe("paste after a document tab change", () => {
       await host.command("edit.undo");
       expect(host.document()).toEqual(initial.document);
     });
-  }, 20_000);
+  }, 40_000);
 
   it("does not paste the text fallback into another tab", async () => {
     await mount(async host => {
@@ -175,7 +177,7 @@ describe("paste after a document tab change", () => {
         expect(document.pages[0]!.objects.filter(object => object.type === "text")).toHaveLength(0);
       }
     });
-  }, 20_000);
+  }, 40_000);
 
   it("cancels a SMILES list started by menu Paste without adding an Undo entry", async () => {
     await mount(async host => {
@@ -189,7 +191,7 @@ describe("paste after a document tab change", () => {
       await act(async () => { pending.resolve(depiction("CCO")); await pending.promise; });
       await finishCanceledPaste(host, initial, otherId, other);
     });
-  }, 20_000);
+  }, 40_000);
 
   it("keeps a newer paste's status when a SMILES list canceled by a tab change finishes later", async () => {
     await mount(async host => {
@@ -200,7 +202,7 @@ describe("paste after a document tab change", () => {
       await vi.waitFor(async () => {
         await act(async () => { await Promise.resolve(); });
         expect(host.status()).toContain("Pasted SMILES structure");
-      });
+      }, { timeout: WAIT_FOR_TIMEOUT });
       const pasted = host.status();
 
       await act(async () => { pending.resolve(depiction("CCO")); await pending.promise; });
@@ -210,5 +212,5 @@ describe("paste after a document tab change", () => {
       await host.command(activateDocumentTabCommandId("initial"));
       expect(host.status()).toBe(CANCELED);
     });
-  }, 20_000);
+  }, 40_000);
 });
