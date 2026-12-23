@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { CMYK_APPROXIMATION_NOTE, hexToRgb, parseCmykColorInput, parseHexColorInput, parseRgbColorInput, rgbToCmyk } from "../customColorSwatches";
 import { detectDialogPlatform, type CustomColorSnapshot, type DialogPlatform } from "./dialogProtocol";
+import { captureScreenColor, detectEyeDropper, type EyeDropperConstructor } from "./eyedropper";
 
 type Mode = "Hex" | "RGB" | "CMYK";
 function valuesFor(mode: Mode, hex: string): string[] {
@@ -9,15 +10,18 @@ function valuesFor(mode: Mode, hex: string): string[] {
 }
 
 export function CustomColorForm({ initial, onSubmit, onCancel, onClear, onReady, busy = false, error,
-  platform = detectDialogPlatform() }: {
+  platform = detectDialogPlatform(), eyedropper = detectEyeDropper() }: {
   initial: CustomColorSnapshot; onSubmit(hex: string): void; onCancel(): void; onClear(): void;
   onReady?(form: HTMLFormElement): void; busy?: boolean; error?: string; platform?: DialogPlatform;
+  eyedropper?: EyeDropperConstructor | null;
 }) {
   const form = useRef<HTMLFormElement>(null);
   const submitting = useRef(false);
   const composing = useRef(false);
   const [mode, setMode] = useState<Mode>("Hex");
   const [values, setValues] = useState([initial.color ?? "#111111"]);
+  const [picked, setPicked] = useState<string | null>(null);
+  const [picking, setPicking] = useState(false);
   const parsed = mode === "Hex" ? parseHexColorInput(values[0]) : mode === "RGB" ? parseRgbColorInput(values[0], values[1], values[2])
     : parseCmykColorInput(values[0], values[1], values[2], values[3]);
   useEffect(() => { if (!busy) submitting.current = false; }, [busy, error]);
@@ -44,6 +48,17 @@ export function CustomColorForm({ initial, onSubmit, onCancel, onClear, onReady,
         }} /></label>)}</div>
       <div className="custom-color-preview" role="img" aria-label={`Color preview: ${parsed.ok ? parsed.hex : "invalid color"}`}
         style={{ backgroundColor: parsed.ok ? parsed.hex : "transparent" }} />
+      {eyedropper !== null && <button type="button" disabled={busy || picking} onClick={() => {
+        setPicking(true);
+        void captureScreenColor(eyedropper).then(hex => { setPicking(false); if (hex) setPicked(hex); });
+      }}>{picking ? "Picking…" : "Eyedropper"}</button>}
+      {picked !== null && <div className="custom-color-eyedropper-preview" role="group" aria-label={`Picked color preview: ${picked}`}>
+        <div className="custom-color-eyedropper-loupe" role="img" aria-label={`Magnified preview of ${picked}`}
+          style={{ backgroundColor: picked }} />
+        <span>{picked} · RGB {Object.values(hexToRgb(picked)!).join(", ")}</span>
+        <button type="button" disabled={busy} onClick={() => { setValues(valuesFor(mode, picked)); setPicked(null); }}>Use this color</button>
+        <button type="button" disabled={busy} onClick={() => setPicked(null)}>Discard</button>
+      </div>}
       {mode === "CMYK" && <p>{CMYK_APPROXIMATION_NOTE}</p>}
       <p id="custom-color-error" role="status">{error ?? (!parsed.ok ? parsed.message : "")}</p>
     </div><div className="cd-page-size-buttons cd-dialog-fit-footer">
