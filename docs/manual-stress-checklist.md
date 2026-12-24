@@ -1917,15 +1917,21 @@ whole-molecule cleanup with the existing behavior, and check save/reopen and exp
 - Open a Custom Color slot and choose Eyedropper: the system picker appears (macOS sampler,
   Windows webview picker, Linux desktop portal), with no screen-recording permission prompt.
   Pick a color outside ChemDraft: it lands straight in the form in the current Hex/RGB/CMYK
-  mode, with no confirmation step. While the picker is up the form is locked ("Picking…",
-  Cancel/OK disabled) and Cmd/Ctrl+W does not close the dialog. Choose Eyedropper again and
+  mode, with no confirmation step; OK then commits the picked color and Cancel discards it.
+  While the picker is up the whole form is locked ("Picking…", mode select, inputs,
+  Clear/Cancel/OK disabled) and Cmd/Ctrl+W does not close the dialog. Choose Eyedropper again and
   press Esc (each platform): the form is unchanged and still open, with focus back on the
   Eyedropper button. On Linux with no portal running, the failure is shown in the dialog
   instead of looking like a cancel. On Windows with no webview EyeDropper, no Eyedropper
   button shows. Close the dialog window itself mid-pick (titlebar/menu), reopen, and pick
-  again: no second system picker stacks on the first. On macOS and Linux the abandoned
-  pick stays in flight until it answers or times out, so the reopened dialog reports a
-  pick is already in progress instead of picking again. With a pick up in one Custom Color
+  again: no second system picker stacks on the first. On Windows the abandoned pick is
+  aborted with the dialog, so picking again works immediately. On macOS and Linux the
+  abandoned pick stays in flight until the system picker itself answers — the 600 s
+  timeout only ends the wait, it does not release the pick — so the reopened dialog
+  reports a pick is already in progress instead of picking again; on Linux, if closing
+  the portal request fails, that lasts until the app restarts. If a Cancel/Close send
+  itself fails, the error shows in the dialog and Cancel/Eyedropper work again (retry
+  closes). With a pick up in one Custom Color
   dialog, start one in another tab's dialog: it reports a pick is already in progress
   instead of stacking. Force a picker failure on macOS and Windows too (not just Linux):
   each shows its message in the dialog, distinct from an Esc cancel.

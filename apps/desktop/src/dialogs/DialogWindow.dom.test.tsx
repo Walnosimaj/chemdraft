@@ -491,3 +491,71 @@ it("cancel interrupting a pending action keeps it pending when the cancel send f
   expect(container.textContent).toContain("Apply failed");
   expect(button("Apply").disabled).toBe(false);
 });
+
+it("replays receipts that arrive during a failing cancel send, keeping the cancel error", async () => {
+  const button = (text: string) => [...container.querySelectorAll<HTMLButtonElement>("button")].find(b => b.textContent === text)!;
+  await act(async () => button("Apply").click());
+  const apply = host.send.mock.calls.at(-1)![1] as DialogMessage;
+  let rejectCancel!: (e: Error) => void;
+  host.send.mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectCancel = reject; }));
+  await act(async () => button("Cancel").click());
+  // Accepted lands while the cancel send is in flight: stashed, not applied.
+  await act(async () => host.receive!({ ...snapshot, type: "result", requestId: apply.requestId, data: { status: "accepted" } }));
+  await act(async () => rejectCancel(new Error("Cancel send failed")));
+  // The replayed "accepted" clears the error; the cancel failure must still surface.
+  expect(container.textContent).toContain("Cancel send failed");
+  expect(button("Apply").disabled).toBe(true);
+  await act(async () => host.receive!({ ...snapshot, type: "result", requestId: apply.requestId, data: { status: "error", error: "Apply failed" } }));
+  expect(container.textContent).toContain("Apply failed");
+  expect(button("Apply").disabled).toBe(false);
+});
+
+it("releases busy when both the interrupted action send and the cancel send fail", async () => {
+  const button = (text: string) => [...container.querySelectorAll<HTMLButtonElement>("button")].find(b => b.textContent === text)!;
+  let rejectApply!: (e: Error) => void;
+  host.send.mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectApply = reject; }));
+  await act(async () => button("Apply").click());
+  let rejectCancel!: (e: Error) => void;
+  host.send.mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectCancel = reject; }));
+  await act(async () => button("Cancel").click());
+  // Action send fails during the cancel flight (swallowed), then cancel fails too.
+  await act(async () => rejectApply(new Error("Apply send failed")));
+  expect(button("Apply").disabled).toBe(true);
+  await act(async () => rejectCancel(new Error("Cancel send failed")));
+  expect(button("Apply").disabled).toBe(false);
+  expect(container.textContent).toContain("Cancel send failed");
+});
+
+it("surfaces a second cancel failure with the identical message", async () => {
+  const button = (text: string) => [...container.querySelectorAll<HTMLButtonElement>("button")].find(b => b.textContent === text)!;
+  host.send.mockRejectedValueOnce(new Error("Cancel send failed"));
+  await act(async () => button("Cancel").click());
+  expect(container.textContent).toContain("Cancel send failed");
+  host.send.mockRejectedValueOnce(new Error("Cancel send failed"));
+  await act(async () => button("Cancel").click());
+  expect(container.textContent).toContain("Cancel send failed");
+  const cancels = host.send.mock.calls.filter(([, m]) => m.type === "action" && m.data.action === "cancel");
+  expect(cancels).toHaveLength(2);
+});
+
+it("guided tour: cancel interrupting a pending action replays its receipt on cancel failure", async () => {
+  act(() => root.unmount()); root = createRoot(container);
+  await act(async () => root.render(createElement(DialogWindow, { hostId: "tour-host" })));
+  const tourSnapshot: Extract<DialogMessage, { type: "snapshot" }> = { ...snapshot, dialogKind: "guidedTour", sessionId: "tour", data: { title: "Tour", scheme: "chemdraw", automatic: false } };
+  await act(async () => { host.receive!(tourSnapshot); await import("../tour/TourForm"); });
+  const button = (text: string) => [...container.querySelectorAll<HTMLButtonElement>("button")].find(b => b.textContent === text)!;
+  for (let i = 0; i < 40 && ![...container.querySelectorAll("button")].some(b => b.textContent === "Finish"); i++) {
+    await act(async () => button("Next").click());
+  }
+  await act(async () => button("Finish").click());
+  const finish = host.send.mock.calls.at(-1)![1] as DialogMessage;
+  let rejectCancel!: (e: Error) => void;
+  host.send.mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectCancel = reject; }));
+  await act(async () => button("Skip tour").click());
+  // Error receipt during the cancel flight must not unlatch cancellation live.
+  await act(async () => host.receive!({ ...tourSnapshot, type: "result", requestId: finish.requestId, data: { status: "error", error: "Finish failed" } }));
+  expect(container.textContent).not.toContain("Finish failed");
+  await act(async () => rejectCancel(new Error("Cancel send failed")));
+  expect(container.textContent).toContain("Finish failed");
+  expect(button("Finish").disabled).toBe(false);
+});

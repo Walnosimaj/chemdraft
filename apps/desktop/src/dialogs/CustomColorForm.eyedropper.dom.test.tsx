@@ -135,6 +135,28 @@ describe("CustomColorForm eyedropper", () => {
     await act(async () => settle({ status: "cancelled" }));
   });
 
+  it("default wiring: windows uses the web EyeDropper and unmount aborts it", async () => {
+    let seen: AbortSignal | undefined;
+    class FakeEyeDropper {
+      open(options?: { signal?: AbortSignal }) {
+        seen = options?.signal;
+        return new Promise<{ sRGBHex: string }>((_resolve, reject) =>
+          seen?.addEventListener("abort", () => reject(new DOMException("abort", "AbortError"))));
+      }
+    }
+    vi.stubGlobal("EyeDropper", FakeEyeDropper);
+    try {
+      await render({ platform: "windows", pickColor: undefined });
+      await act(async () => button("Eyedropper").click());
+      expect(seen).toBeDefined();
+      expect(seen!.aborted).toBe(false);
+      await act(async () => root.unmount());
+      expect(seen!.aborted).toBe(true);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("survives a synchronously throwing picker and a double-click", async () => {
     await render({ pickColor: () => { throw new Error("sync boom"); } });
     await act(async () => button("Eyedropper").click());

@@ -64,7 +64,9 @@ function DialogWindowContent({ hostId }: { hostId: string }) {
   const pendingRequestId = useRef<string | undefined>(undefined);
   // Receipt for an action interrupted by a cancel whose send is still in
   // flight: replayed if the cancel send fails and the dialog stays open.
-  const interruptedReceipt = useRef<DialogMessage | undefined>(undefined);
+  const interruptedReceipts = useRef<DialogMessage[]>([]);
+  const cancellationRequestId = useRef<string | undefined>(undefined);
+  const interruptedSendFailed = useRef(false);
   const messageHandler = useRef<((message: DialogMessage) => void) | undefined>(undefined);
   const readySession = useRef<string | undefined>(undefined);
   const contentObservation = useRef<(() => void) | undefined>(undefined);
@@ -144,11 +146,11 @@ function DialogWindowContent({ hostId }: { hostId: string }) {
         clearTimeout(pending.timer);
         if (message.data.status === "preview" && message.data.preview) pending.resolve(message.data.preview);
         else pending.reject(new Error(message.data.error ?? "Preview unavailable"));
-      } else if (latest && cancellationRequested.current && latest.dialogKind !== "guidedTour" && sameDialog(message, latest) && message.type === "result" && message.requestId === pendingRequestId.current) {
-        // Late receipt after Cancel: ignored if the cancel lands (window
-        // closes), replayed if the cancel send fails (see sendAction).
-        interruptedReceipt.current = message;
-      } else if (latest && (!cancellationRequested.current || latest.dialogKind === "guidedTour") && sameDialog(message, latest) && message.type === "result" && message.requestId === pendingRequestId.current) {
+      } else if (latest && cancellationRequested.current && message.requestId !== cancellationRequestId.current && sameDialog(message, latest) && message.type === "result" && message.requestId === pendingRequestId.current) {
+        // Receipt for an action interrupted by Cancel: ignored if the cancel
+        // lands (window closes), replayed in order if its send fails.
+        interruptedReceipts.current.push(message);
+      } else if (latest && (!cancellationRequested.current || message.requestId === cancellationRequestId.current) && sameDialog(message, latest) && message.type === "result" && message.requestId === pendingRequestId.current) {
         if (message.data.status === "accepted") {
           clearTimeout(actionTimer.current);
           setError(undefined);
@@ -165,7 +167,9 @@ function DialogWindowContent({ hostId }: { hostId: string }) {
           // through the same host action as the form's Cancel and Close controls.
           cancellationRequested.current = true;
           pendingRequestId.current = undefined;
-          void sendDialogMessage(hostId, { ...dialogEnvelope(latest), requestId: crypto.randomUUID(), type: "action", data: { action: "cancel" } }).catch(e => { cancellationRequested.current = false; actionPending.current = false; setBusy(false); setError(String(e)); });
+          const cancelId = crypto.randomUUID();
+          cancellationRequestId.current = cancelId;
+          void sendDialogMessage(hostId, { ...dialogEnvelope(latest), requestId: cancelId, type: "action", data: { action: "cancel" } }).catch(e => { cancellationRequested.current = false; cancellationRequestId.current = undefined; actionPending.current = false; setBusy(false); setError(String(e)); });
           return;
         }
         // A successful terminal receipt precedes native destruction. Never reopen Apply here.
@@ -217,6 +221,24 @@ function DialogWindowContent({ hostId }: { hostId: string }) {
     }, percent === 100 ? 0 : 120);
     return () => { clearTimeout(debounce); clearTimeout(previewTimer.current); };
   }, [hostId, snapshot, percent]);
+  // Cancel send failed and the dialog stays open: replay any receipts that
+  // arrived during the flight, then surface the cancel failure unless a
+  // replayed receipt already set its own error (an "accepted" replay clears
+  // the error, which would also strand CustomColorForm's closing latch).
+  const failCancellation = (e: unknown, interrupted: boolean) => {
+    cancellationRequested.current = false;
+    cancellationRequestId.current = undefined;
+    const receipts = interruptedReceipts.current;
+    interruptedReceipts.current = [];
+    for (const receipt of receipts) messageHandler.current?.(receipt);
+    if (!interrupted || interruptedSendFailed.current) {
+      clearTimeout(actionTimer.current);
+      actionPending.current = false;
+      setBusy(false);
+    }
+    interruptedSendFailed.current = false;
+    setError(prev => prev ?? String(e));
+  };
   const sendAction = (data: Extract<DialogMessage, { type: "action" }>["data"]) => {
     if (!snapshot) return;
     if (snapshot.dialogKind === "pageEnlargement" || snapshot.dialogKind === "pluginTextPrompt" || snapshot.dialogKind === "appHandoff") {
@@ -239,19 +261,15 @@ function DialogWindowContent({ hostId }: { hostId: string }) {
       actionPending.current = true;
       setBusy(true);
       const requestId = crypto.randomUUID();
+      cancellationRequestId.current = requestId;
       if (!interrupted) {
         pendingRequestId.current = requestId;
         startAcceptanceDeadline();
       }
+      setError(undefined);
       void sendDialogMessage(hostId, { ...dialogEnvelope(snapshot), requestId, type: "action", data }).catch(e => {
         if (!interrupted && pendingRequestId.current !== requestId) return;
-        if (!interrupted) {
-          clearTimeout(actionTimer.current);
-          actionPending.current = false;
-          setBusy(false);
-        }
-        cancellationRequested.current = false;
-        setError(String(e));
+        failCancellation(e, interrupted);
       });
       return;
     }
@@ -270,18 +288,10 @@ function DialogWindowContent({ hostId }: { hostId: string }) {
       // Clear any stale error first so a failed send always surfaces as a
       // change; on failure the dialog stays open and must be usable again.
       setError(undefined);
-      void sendDialogMessage(hostId, { ...dialogEnvelope(snapshot), requestId: crypto.randomUUID(), type: "action", data })
-        .catch(e => {
-          cancellationRequested.current = false;
-          if (!interrupted) {
-            actionPending.current = false;
-            setBusy(false);
-          }
-          setError(String(e));
-          const receipt = interruptedReceipt.current;
-          interruptedReceipt.current = undefined;
-          if (receipt) messageHandler.current?.(receipt);
-        });
+      const requestId = crypto.randomUUID();
+      cancellationRequestId.current = requestId;
+      void sendDialogMessage(hostId, { ...dialogEnvelope(snapshot), requestId, type: "action", data })
+        .catch(e => failCancellation(e, interrupted));
       return;
     }
     if ((snapshot.dialogKind === "engineInstall" || snapshot.dialogKind === "toolInstall") && data.action === "cancelInstall") {
@@ -300,7 +310,9 @@ function DialogWindowContent({ hostId }: { hostId: string }) {
     }
     startAcceptanceDeadline();
     void sendDialogMessage(hostId, { ...dialogEnvelope(snapshot), requestId, type: "action", data }).catch(e => {
-      if (cancellationRequested.current) return;
+      // No receipt will arrive for this action; if the interrupting cancel
+      // also fails, failCancellation must release busy instead of waiting.
+      if (cancellationRequested.current) { interruptedSendFailed.current = true; return; }
       clearTimeout(actionTimer.current); actionPending.current = false; setBusy(false); setError(String(e));
     });
   };

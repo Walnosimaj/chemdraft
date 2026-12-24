@@ -120,6 +120,24 @@ describe("eyedropper", () => {
     await expect(pending).resolves.toEqual({ status: "cancelled" });
   });
 
+  it("web picker: an already-aborted signal cancels immediately", async () => {
+    let seen: AbortSignal | undefined;
+    class Fake {
+      open(options?: { signal?: AbortSignal }) {
+        seen = options?.signal;
+        return new Promise<{ sRGBHex: string }>((_resolve, reject) => {
+          if (seen?.aborted) reject(new DOMException("abort", "AbortError"));
+          else seen?.addEventListener("abort", () => reject(new DOMException("abort", "AbortError")));
+        });
+      }
+    }
+    const abort = new AbortController();
+    abort.abort();
+    await expect(pickScreenColor({ platform: "windows", eyeDropper: Fake, signal: abort.signal }))
+      .resolves.toEqual({ status: "cancelled" });
+    expect(seen!.aborted).toBe(true);
+  });
+
   it("web picker: single-flight and timeout match the native paths", async () => {
     class Hanging {
       open(options?: { signal?: AbortSignal }) {
