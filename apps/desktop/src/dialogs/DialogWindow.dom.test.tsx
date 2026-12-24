@@ -798,12 +798,79 @@ it("guided tour: accepted Skip that never settles recovers at the cancel deadlin
 
 it("host switch clears a pending cancel deadline", async () => {
   const button = (text: string) => [...container.querySelectorAll<HTMLButtonElement>("button")].find(b => b.textContent === text)!;
+  const timersBefore = vi.getTimerCount();
   await act(async () => button("Cancel").click());
+  expect(vi.getTimerCount()).toBeGreaterThan(timersBefore);
   expect(host.send.mock.calls.filter(([, m]) => m.type === "action" && m.data.action === "cancel")).toHaveLength(1);
   // Same component, new host: the old cancel's 30 s deadline must not fire
   // into the new host's dialog.
   await act(async () => root.render(createElement(DialogWindow, { hostId: "other-host" })));
+  // The deadline timer itself is gone, not just its DOM effect (the fresh
+  // host has no snapshot, so an alert assertion alone would be tautological).
+  expect(vi.getTimerCount()).toBeLessThanOrEqual(timersBefore);
   await act(async () => vi.advanceTimersByTimeAsync(31000));
   expect(container.querySelector('[role="alert"]')).toBeNull();
   expect(container.textContent).not.toContain("did not acknowledge");
+});
+
+it("guided tour: accepted receipt for an interrupting Skip keeps the latch", async () => {
+  act(() => root.unmount()); root = createRoot(container);
+  await act(async () => root.render(createElement(DialogWindow, { hostId: "tour-host" })));
+  const tourSnapshot: Extract<DialogMessage, { type: "snapshot" }> = { ...snapshot, dialogKind: "guidedTour", sessionId: "tour5", data: { title: "Tour", scheme: "chemdraw", automatic: false } };
+  await act(async () => { host.receive!(tourSnapshot); await import("../tour/TourForm"); });
+  const button = (text: string) => [...container.querySelectorAll<HTMLButtonElement>("button")].find(b => b.textContent === text)!;
+  for (let i = 0; i < 40 && ![...container.querySelectorAll("button")].some(b => b.textContent === "Finish"); i++) {
+    await act(async () => button("Next").click());
+  }
+  await act(async () => button("Finish").click());
+  host.send.mockImplementationOnce(() => new Promise(() => {}));
+  await act(async () => button("Skip tour").click());
+  const skip = host.send.mock.calls.at(-1)![1] as DialogMessage;
+  // Accepted under the cancel's own id while Finish is still pending: not a
+  // recovery — the latch holds until settle or the cancel deadline.
+  await act(async () => host.receive!({ ...tourSnapshot, type: "result", requestId: skip.requestId, data: { status: "accepted" } }));
+  await act(async () => button("Skip tour").click());
+  expect(host.send.mock.calls.filter(([, m]) => m.type === "action" && m.data.action === "cancel")).toHaveLength(1);
+  await act(async () => { vi.advanceTimersByTime(31000); });
+  expect(container.textContent).toContain("did not acknowledge");
+});
+
+it("replayed exported receipt starts auto-close without the stale cancel error", async () => {
+  act(() => root.unmount()); root = createRoot(container);
+  await act(async () => root.render(createElement(DialogWindow, { hostId: "export-host" })));
+  const exportSnapshot: Extract<DialogMessage, { type: "snapshot" }> = { ...snapshot, dialogKind: "export", sessionId: "export-replay", data: { title: "Origin", options: exportFixture() } };
+  await act(async () => { host.receive!(exportSnapshot); await import("./ExportForm"); });
+  const button = (text: string) => [...container.querySelectorAll<HTMLButtonElement>("button")].find(b => b.textContent === text)!;
+  await act(async () => button("Export").click());
+  const action = host.send.mock.calls.at(-1)![1] as DialogMessage;
+  let rejectCancel!: (e: Error) => void;
+  host.send.mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectCancel = reject; }));
+  await act(async () => button("Cancel").click());
+  // Clean exported receipt queues during the failing cancel flight; replay
+  // starts the auto-close cancel and the stale failure must not surface.
+  await act(async () => host.receive!({ ...exportSnapshot, type: "result", requestId: action.requestId, data: { status: "exported" } }));
+  await act(async () => rejectCancel(new Error("Cancel send failed")));
+  expect(container.textContent).not.toContain("Cancel send failed");
+  const cancels = host.send.mock.calls.filter(([, m]) => m.type === "action" && m.data.action === "cancel");
+  expect(cancels).toHaveLength(2);
+});
+
+it("late rejection from a superseded action does not clobber its successor", async () => {
+  const button = (text: string) => [...container.querySelectorAll<HTMLButtonElement>("button")].find(b => b.textContent === text)!;
+  let rejectFirst!: (e: Error) => void;
+  host.send.mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectFirst = reject; }));
+  await act(async () => button("Apply").click());
+  const first = host.send.mock.calls.at(-1)![1] as DialogMessage;
+  await act(async () => host.receive!({ ...snapshot, type: "result", requestId: first.requestId, data: { status: "error", error: "Apply failed" } }));
+  expect(button("Apply").disabled).toBe(false);
+  await act(async () => button("Apply").click());
+  expect(button("Apply").disabled).toBe(true);
+  await act(async () => rejectFirst(new Error("late failure")));
+  // Second action still owns busy/error; its receipt still lands.
+  expect(button("Apply").disabled).toBe(true);
+  expect(container.textContent).not.toContain("late failure");
+  const second = host.send.mock.calls.at(-1)![1] as DialogMessage;
+  await act(async () => host.receive!({ ...snapshot, type: "result", requestId: second.requestId, data: { status: "error", error: "Second failed" } }));
+  expect(container.textContent).toContain("Second failed");
+  expect(button("Apply").disabled).toBe(false);
 });

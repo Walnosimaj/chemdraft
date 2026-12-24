@@ -1947,11 +1947,14 @@ whole-molecule cleanup with the existing behavior, and check save/reopen and exp
   the wait, it does not release the pick — so the reopened dialog reports a pick is
   already in progress instead of picking again. Bounded exception on every platform:
   after the 900 s lease a still-live abandoned picker can be stacked on, so a dead
-  holder never disables picking until restart. On Linux the pick is released when the
-  portal answers or at the 600 s timeout (which closes the portal request); if closing
-  the portal request fails (600 s response timeout or 30 s call timeout), supervised
-  cleanup retries the close and watches for the answer, holding "already in progress"
-  only until the interaction ends (bounded, never until app restart). A portal that
+  holder never disables picking until restart. On Linux the outcome resolves when
+  the portal answers or at the 600 s timeout; the lock is then held until the
+  portal request closes, its answer arrives, or the supervision/lease bound is
+  reached, whichever comes first. If closing fails (600 s response timeout, 30 s
+  call timeout, or a failed re-subscribe), supervised cleanup retries the close
+  and watches for the answer, holding "already in progress" meanwhile (bounded,
+  never until app restart; correct in-progress behavior between 600 s and the
+  bound is not a failure). A portal that
   ignores the handle token is followed to its returned request handle instead of
   failing. On Windows the app-wide host lock (not the per-dialog guard) is what makes
   the second dialog report "already in progress"; verify with two real dialog windows. If a Cancel/Close send

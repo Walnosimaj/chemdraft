@@ -435,7 +435,7 @@ async fn pick_linux(in_flight: PickInFlight) -> Result<PickColorResponse, PickCo
 async fn subscribe_portal_response(
     connection: &zbus::Connection,
     path: &str,
-) -> Option<zbus::SignalStream<'static>> {
+) -> Option<zbus::proxy::SignalStream<'static>> {
     use std::time::Duration;
     let subscribe = async {
         // Owned proxy: the stream must outlive this call (the cleanup
@@ -529,7 +529,7 @@ async fn close_portal_request(connection: &zbus::Connection, path: &str) -> Port
 fn supervise_portal_cleanup(
     connection: zbus::Connection,
     path: String,
-    responses: Option<zbus::SignalStream<'static>>,
+    responses: Option<zbus::proxy::SignalStream<'static>>,
     in_flight: PickInFlight,
     request_may_not_exist_yet: bool,
 ) {
