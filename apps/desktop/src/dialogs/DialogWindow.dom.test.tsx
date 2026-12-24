@@ -753,3 +753,15 @@ it("guided tour: accepted Skip that never settles recovers at the cancel deadlin
   const cancels = host.send.mock.calls.filter(([, m]) => m.type === "action" && m.data.action === "cancel");
   expect(cancels).toHaveLength(2);
 });
+
+it("host switch clears a pending cancel deadline", async () => {
+  const button = (text: string) => [...container.querySelectorAll<HTMLButtonElement>("button")].find(b => b.textContent === text)!;
+  await act(async () => button("Cancel").click());
+  expect(host.send.mock.calls.filter(([, m]) => m.type === "action" && m.data.action === "cancel")).toHaveLength(1);
+  // Same component, new host: the old cancel's 30 s deadline must not fire
+  // into the new host's dialog.
+  await act(async () => root.render(createElement(DialogWindow, { hostId: "other-host" })));
+  await act(async () => vi.advanceTimersByTimeAsync(31000));
+  expect(container.querySelector('[role="alert"]')).toBeNull();
+  expect(container.textContent).not.toContain("did not acknowledge");
+});

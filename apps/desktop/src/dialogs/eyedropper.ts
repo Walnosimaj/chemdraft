@@ -53,9 +53,9 @@ function failureMessage(error: unknown): string {
 }
 
 /**
- * One web pick at a time per webview realm. (Each dialog window is its own
- * realm, so a second dialog's pick is stopped by the browser instead —
- * mapped to the same message below.)
+ * One web pick at a time per webview realm. Each dialog window is its own
+ * realm, so cross-dialog exclusion on Windows comes from the host-side
+ * pick lock in pickScreenColor below; this flag is the same-realm guard.
  */
 let webPickInFlight = false;
 
@@ -64,6 +64,7 @@ export async function pickWithWebEyeDropper(
   ctor: EyeDropperConstructor | null = detectEyeDropper(),
   signal?: AbortSignal,
   timeoutMs = 600_000,
+  onSettled?: () => void,
 ): Promise<PickColorOutcome> {
   if (!ctor) {
     return { status: "failed", message: "This system has no color picker ChemDraft can use." };
@@ -105,13 +106,14 @@ export async function pickWithWebEyeDropper(
   })();
   void pick.finally(() => {
     webPickInFlight = false;
+    onSettled?.();
     clearTimeout(timer);
     signal?.removeEventListener("abort", forwardAbort);
   });
   return Promise.race([pick, timeout]);
 }
 
-export type NativePickInvoke = (command: string) => Promise<unknown>;
+export type NativePickInvoke = (command: string, args?: Record<string, unknown>) => Promise<unknown>;
 
 /** macOS/Linux path: the native command returns the same outcome shape. */
 export async function pickWithNativePicker(
@@ -147,14 +149,34 @@ export function pickerAvailable({ platform, eyeDropper = detectEyeDropper(), nat
   return platform === "windows" ? eyeDropper !== null : nativeAvailable;
 }
 
-export function pickScreenColor(deps: PickerDeps): Promise<PickColorOutcome> {
+export async function pickScreenColor(deps: PickerDeps): Promise<PickColorOutcome> {
   // An explicit null means "no web picker"; omitted/undefined detects,
   // matching pickerAvailable so the pair never disagrees.
   if (deps.platform === "windows") {
-    return pickWithWebEyeDropper(deps.eyeDropper === undefined ? detectEyeDropper() : deps.eyeDropper, deps.signal);
+    const ctor = deps.eyeDropper === undefined ? detectEyeDropper() : deps.eyeDropper;
+    if (!ctor) return pickWithWebEyeDropper(ctor, deps.signal);
+    if (!(deps.nativeAvailable ?? isTauri())) {
+      // Web build: no host to lock against; the per-realm guard is all
+      // there is, and there is only one realm.
+      return pickWithWebEyeDropper(ctor, deps.signal);
+    }
+    // App-wide host lock: each dialog is its own webview realm, so the
+    // module flag cannot stop a second dialog stacking a picker. The
+    // lock is released when open() settles — not when the timeout outcome
+    // resolves — and the host lease expiry covers a webview dying first.
+    const run: NativePickInvoke = deps.nativeInvoke ?? ((command, args) => invoke(command, args));
+    const token = globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random()}`;
+    try {
+      await run("acquire_color_pick_lock", { token });
+    } catch (error) {
+      return { status: "failed", message: failureMessage(error) };
+    }
+    return pickWithWebEyeDropper(ctor, deps.signal, undefined, () => {
+      void run("release_color_pick_lock", { token }).catch(() => undefined);
+    });
   }
   if (!(deps.nativeAvailable ?? isTauri())) {
-    return Promise.resolve({ status: "failed", message: "The system color picker is only available in the desktop app." });
+    return { status: "failed", message: "The system color picker is only available in the desktop app." };
   }
   return pickWithNativePicker(deps.nativeInvoke);
 }

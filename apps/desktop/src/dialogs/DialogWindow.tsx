@@ -229,7 +229,7 @@ function DialogWindowContent({ hostId }: { hostId: string }) {
     };
     messageHandler.current = handleMessage;
     void subscribeDialogHost(hostId, handleMessage).then(unlisten => { if (stopped) unlisten(); else stop = unlisten; }).catch(e => { if (!stopped) setError(prev => prev?.trim() ? prev : errorText(e)); });
-    return () => { stopped = true; stop?.(); clearTimeout(actionTimer.current); clearTimeout(previewTimer.current); clearPreview(); };
+    return () => { stopped = true; stop?.(); clearTimeout(actionTimer.current); clearTimeout(cancelTimer.current); clearTimeout(previewTimer.current); clearPreview(); };
   }, [hostId]);
   // React committed the form, including first-field focus. Hidden webviews suspend rAF: never wait for it.
   // All content-fit forms use this path, including later notices and installation progress.

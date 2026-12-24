@@ -2,10 +2,10 @@
 //! button (maintainer direction, PR #677). Each platform uses its own picker,
 //! so no platform captures the screen and none needs a screen-recording
 //! permission: macOS `NSColorSampler`, Linux the desktop portal's
-//! `Screenshot.PickColor`. Windows does not call this command — the webview's
-//! EyeDropper API is its system picker, and the capability grant excludes
-//! Windows, so the ACL denies the invoke there; the Unsupported arm below is
-//! only reachable if that grant is ever widened.
+//! `Screenshot.PickColor`. Windows uses the webview's EyeDropper API as its
+//! system picker, so it never calls `pick_screen_color` (the Unsupported arm
+//! below); it does call the lock commands, because each dialog is its own
+//! webview and only a host-side lock stops two dialogs stacking pickers.
 //!
 //! Cancellation (Esc in the system picker) is a normal outcome, distinct from
 //! failure: the frontend leaves the form unchanged on Cancelled and shows the
@@ -47,28 +47,52 @@ fn hex_from_unit_rgb(red: f64, green: f64, blue: f64) -> String {
     format!("#{:02x}{:02x}{:02x}", channel(red), channel(green), channel(blue))
 }
 
-/// One native pick at a time, process-wide: the per-form guard cannot stop
-/// two dialogs (or a retry after a timeout) stacking a second system picker
-/// on a still-live first one.
-static PICK_IN_FLIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// One system pick at a time, process-wide, on every platform: the per-form
+/// guard cannot stop two dialogs (each its own webview on Windows) stacking
+/// a second system picker on a still-live first one. The lease expiry is the
+/// backstop for a holder that dies without releasing (webview crash, a
+/// native session that never answers): after it, the next pick may proceed
+/// instead of reporting "already in progress" until the app restarts. It is
+/// longer than every pick timeout, so it never steals a live pick.
+const PICK_LEASE: std::time::Duration = std::time::Duration::from_secs(900);
 
-#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
-struct PickInFlight;
+struct PickLease {
+    owner: String,
+    acquired: std::time::Instant,
+}
 
-#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
+static PICK_LOCK: std::sync::Mutex<Option<PickLease>> = std::sync::Mutex::new(None);
+
+struct PickInFlight {
+    owner: String,
+}
+
 impl PickInFlight {
-    fn acquire() -> Option<Self> {
-        use std::sync::atomic::Ordering;
-        PICK_IN_FLIGHT
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .ok()
-            .map(|_| Self)
+    fn acquire(owner: String) -> Option<Self> {
+        let mut slot = PICK_LOCK.lock().ok()?;
+        if let Some(lease) = slot.as_ref() {
+            if lease.acquired.elapsed() < PICK_LEASE {
+                return None;
+            }
+        }
+        *slot = Some(PickLease { owner: owner.clone(), acquired: std::time::Instant::now() });
+        Some(Self { owner })
     }
 }
 
 impl Drop for PickInFlight {
     fn drop(&mut self) {
-        PICK_IN_FLIGHT.store(false, std::sync::atomic::Ordering::Release);
+        release_pick_lock(&self.owner);
+    }
+}
+
+/// Release only the caller's own lease: a stale holder must not free a
+/// newer pick that stole its expired lease.
+fn release_pick_lock(owner: &str) {
+    if let Ok(mut slot) = PICK_LOCK.lock() {
+        if slot.as_ref().is_some_and(|lease| lease.owner == owner) {
+            *slot = None;
+        }
     }
 }
 
@@ -97,7 +121,7 @@ pub(crate) async fn pick_screen_color(
     #[cfg(not(target_os = "macos"))]
     let _ = &app;
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    let in_flight = match PickInFlight::acquire() {
+    let in_flight = match PickInFlight::acquire(format!("{}:native", window.label())) {
         Some(guard) => guard,
         None => {
             return Err(failed("A system color pick is already in progress."))
@@ -117,6 +141,41 @@ pub(crate) async fn pick_screen_color(
             "This platform's color picker is the webview EyeDropper, not the native command."
                 .to_string(),
         ))
+    }
+}
+
+
+/// Windows: acquire the app-wide pick lock before opening the webview
+/// EyeDropper. The token ties release to this pick, so a late release from
+/// an abandoned pick cannot free a newer one.
+#[tauri::command]
+pub(crate) fn acquire_color_pick_lock(
+    window: tauri::WebviewWindow,
+    token: String,
+) -> Result<(), PickColorError> {
+    if !is_custom_color_dialog_label(window.label()) {
+        return Err(failed(
+            "The system color picker is only available from the Custom Color dialog.",
+        ));
+    }
+    if token.is_empty() || token.len() > 128 {
+        return Err(failed("The system color picker could not start."));
+    }
+    // The guard is deliberately leaked into the lease: release is the
+    // paired command below (or lease expiry if this webview dies first).
+    match PickInFlight::acquire(format!("{}:{token}", window.label())) {
+        Some(guard) => {
+            std::mem::forget(guard);
+            Ok(())
+        }
+        None => Err(failed("A system color pick is already in progress.")),
+    }
+}
+
+#[tauri::command]
+pub(crate) fn release_color_pick_lock(window: tauri::WebviewWindow, token: String) {
+    if is_custom_color_dialog_label(window.label()) {
+        release_pick_lock(&format!("{}:{token}", window.label()));
     }
 }
 
@@ -158,13 +217,22 @@ async fn pick_macos(
                 // Esc: AppKit calls the handler with nil.
                 None => Ok(PickColorResponse::Cancelled),
                 Some(color) => match color.colorUsingColorSpace(&NSColorSpace::sRGBColorSpace()) {
-                    Some(srgb) => Ok(PickColorResponse::Picked {
-                        hex: hex_from_unit_rgb(
+                    Some(srgb) => {
+                        let (red, green, blue) = (
                             srgb.redComponent(),
                             srgb.greenComponent(),
                             srgb.blueComponent(),
-                        ),
-                    }),
+                        );
+                        // Same rejection as the Linux portal path: a
+                        // non-finite channel is a failure, not a zeroed color.
+                        if red.is_finite() && green.is_finite() && blue.is_finite() {
+                            Ok(PickColorResponse::Picked {
+                                hex: hex_from_unit_rgb(red, green, blue),
+                            })
+                        } else {
+                            Err(failed("The picked color could not be converted to sRGB."))
+                        }
+                    }
                     None => Err(failed("The picked color could not be converted to sRGB.")),
                 },
             };
@@ -231,14 +299,9 @@ async fn pick_linux(in_flight: PickInFlight) -> Result<PickColorResponse, PickCo
     // Every portal round-trip is bounded: zbus has no default reply timeout,
     // and an unbounded wait here locks the dialog with Cancel disabled.
     let setup = async {
-        let request = Proxy::new(
-            &connection,
-            "org.freedesktop.portal.Desktop",
-            request_path.as_str(),
-            "org.freedesktop.portal.Request",
-        )
-        .await?;
-        let responses = request.receive_signal("Response").await?;
+        let responses = subscribe_portal_response(&connection, &request_path)
+            .await
+            .ok_or_else(|| zbus::Error::Failure("portal subscription failed".to_string()))?;
         let portal = Proxy::new(
             &connection,
             "org.freedesktop.portal.Desktop",
@@ -271,24 +334,37 @@ async fn pick_linux(in_flight: PickInFlight) -> Result<PickColorResponse, PickCo
             )))
         }
         Err(_) => {
-            if !close_portal_request(&connection, &request_path).await {
-                std::mem::forget(in_flight);
-            }
+            // The call may still create the request late; supervised
+            // cleanup keeps the lock while that interaction may be live
+            // and releases it once it has ended — never permanently.
+            supervise_portal_cleanup(connection, request_path, Some(responses), in_flight);
             return Err(failed("The desktop portal did not answer."));
         }
     };
     // A portal that ignores handle_token answers on a different Request
-    // object than the one subscribed above; waiting would hang the dialog.
-    if handle.as_str() != request_path {
-        // Close the orphaned interaction instead of leaving its picker up.
-        // If Close fails the picker may still be live: latch the guard.
-        // Consequence: later picks report "already in progress" until the
-        // app restarts — preferable to stacking a second system picker.
-        if !close_portal_request(&connection, handle.as_str()).await {
-            std::mem::forget(in_flight);
+    // object than the one subscribed above. The portal spec's compatibility
+    // fallback is to move the subscription to the returned handle and carry
+    // on; a Response fired in the milliseconds before the new subscription
+    // lands would be missed, which the hang guard below then bounds.
+    let mut responses = if handle.as_str() == request_path {
+        responses
+    } else {
+        match subscribe_portal_response(&connection, handle.as_str()).await {
+            Some(stream) => stream,
+            None => {
+                supervise_portal_cleanup(
+                    connection,
+                    handle.as_str().to_string(),
+                    None,
+                    in_flight,
+                );
+                return Err(failed(
+                    "The desktop portal answered on an unexpected request path.",
+                ));
+            }
         }
-        return Err(failed("The desktop portal answered on an unexpected request path."));
-    }
+    };
+    let request_path = handle.as_str().to_string();
 
     // Same hang guard as macOS: a portal that accepts the pick and never
     // answers must not lock the dialog for good.
@@ -298,9 +374,7 @@ async fn pick_linux(in_flight: PickInFlight) -> Result<PickColorResponse, PickCo
             return Err(failed("The desktop portal closed the color pick without an answer."))
         }
         Err(_) => {
-            if !close_portal_request(&connection, &request_path).await {
-                std::mem::forget(in_flight);
-            }
+            supervise_portal_cleanup(connection, request_path, Some(responses), in_flight);
             return Err(failed("The system color picker closed without an answer."));
         }
     };
@@ -311,10 +385,47 @@ async fn pick_linux(in_flight: PickInFlight) -> Result<PickColorResponse, PickCo
     portal_outcome(response, &results)
 }
 
+/// Subscribe to a Request object's Response signal, bounded like every
+/// other portal round-trip.
+#[cfg(target_os = "linux")]
+async fn subscribe_portal_response(
+    connection: &zbus::Connection,
+    path: &str,
+) -> Option<zbus::SignalStream<'static>> {
+    use std::time::Duration;
+    let subscribe = async {
+        // Owned proxy: the stream must outlive this call (the cleanup
+        // supervisor may own it), so it cannot borrow the path.
+        let request = zbus::Proxy::new_owned(
+            connection.clone(),
+            "org.freedesktop.portal.Desktop",
+            path.to_string(),
+            "org.freedesktop.portal.Request",
+        )
+        .await
+        .ok()?;
+        request.receive_signal("Response").await.ok()
+    };
+    tokio::time::timeout(Duration::from_secs(10), subscribe)
+        .await
+        .ok()
+        .flatten()
+}
+
+#[cfg(target_os = "linux")]
+enum PortalClose {
+    /// Close accepted, or the request object is already gone: the
+    /// interaction has ended either way.
+    Ended,
+    /// Close failed for a reason that may be transient; the picker may
+    /// still be live.
+    Failed,
+}
+
 /// Best-effort `Request.Close` so an abandoned pick does not leave the
 /// portal's picker UI up or conflict with the next pick.
 #[cfg(target_os = "linux")]
-async fn close_portal_request(connection: &zbus::Connection, path: &str) -> bool {
+async fn close_portal_request(connection: &zbus::Connection, path: &str) -> PortalClose {
     use std::time::Duration;
     let close = async {
         let request = zbus::Proxy::new(
@@ -323,11 +434,70 @@ async fn close_portal_request(connection: &zbus::Connection, path: &str) -> bool
             path,
             "org.freedesktop.portal.Request",
         )
-        .await
-        .ok()?;
-        request.call::<_, _, ()>("Close", &()).await.ok()
+        .await?;
+        request.call::<_, _, ()>("Close", &()).await
     };
-    matches!(tokio::time::timeout(Duration::from_secs(2), close).await, Ok(Some(())))
+    match tokio::time::timeout(Duration::from_secs(2), close).await {
+        Ok(Ok(())) => PortalClose::Ended,
+        Ok(Err(error)) => {
+            // A request that no longer exists has already ended; only
+            // other errors leave the interaction possibly live.
+            let text = error.to_string();
+            if text.contains("UnknownObject")
+                || text.contains("UnknownInterface")
+                || text.contains("UnknownMethod")
+            {
+                PortalClose::Ended
+            } else {
+                PortalClose::Failed
+            }
+        }
+        Err(_) => PortalClose::Failed,
+    }
+}
+
+/// Own an abandoned portal interaction until it has ended, holding the
+/// pick lock meanwhile so no second picker stacks on it. Retries Close and
+/// watches for the Response; releases the lock when either shows the
+/// interaction ended, and in all cases after a bounded supervision window
+/// (the lease expiry is the final backstop). A transient portal failure
+/// therefore delays the next pick, but never disables picking until the
+/// app restarts.
+#[cfg(target_os = "linux")]
+fn supervise_portal_cleanup(
+    connection: zbus::Connection,
+    path: String,
+    responses: Option<zbus::SignalStream<'static>>,
+    in_flight: PickInFlight,
+) {
+    use futures_lite::StreamExt;
+    use std::time::Duration;
+    tokio::spawn(async move {
+        let _in_flight = in_flight;
+        let mut responses = responses;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(600);
+        loop {
+            if matches!(close_portal_request(&connection, &path).await, PortalClose::Ended) {
+                return;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return;
+            }
+            match responses.as_mut() {
+                Some(stream) => {
+                    // A Response (or the stream ending) means the
+                    // interaction is over, whatever Close said.
+                    if tokio::time::timeout(Duration::from_secs(5), stream.next())
+                        .await
+                        .is_ok()
+                    {
+                        return;
+                    }
+                }
+                None => tokio::time::sleep(Duration::from_secs(5)).await,
+            }
+        }
+    });
 }
 
 /// Portal Response codes: 0 = picked, 1 = user cancelled, anything else is
@@ -424,10 +594,13 @@ mod tests {
 
     #[test]
     fn only_one_native_pick_runs_at_a_time() {
-        let first = PickInFlight::acquire().expect("first pick acquires");
-        assert!(PickInFlight::acquire().is_none());
+        let first = PickInFlight::acquire("dialog-a".to_string()).expect("first pick acquires");
+        assert!(PickInFlight::acquire("dialog-b".to_string()).is_none());
+        // A stale owner cannot release someone else's lease.
+        release_pick_lock("dialog-b");
+        assert!(PickInFlight::acquire("dialog-b".to_string()).is_none());
         drop(first);
-        assert!(PickInFlight::acquire().is_some());
+        assert!(PickInFlight::acquire("dialog-b".to_string()).is_some());
     }
 
     #[cfg(target_os = "linux")]

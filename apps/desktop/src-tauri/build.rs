@@ -129,6 +129,8 @@ fn main() {
             "ocsr_recognize_image",
             "ocsr_recognize_cancel",
             "pick_screen_color",
+            "acquire_color_pick_lock",
+            "release_color_pick_lock",
             "screen_capture_available",
             "screen_capture_permission_status",
             "request_screen_capture_permission",

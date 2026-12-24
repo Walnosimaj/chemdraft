@@ -2112,6 +2112,8 @@ pub fn run() {
             ocsr_engine::ocsr_recognize_image,
             ocsr_engine::ocsr_recognize_cancel,
             color_picker::pick_screen_color,
+            color_picker::acquire_color_pick_lock,
+            color_picker::release_color_pick_lock,
             screen_capture::screen_capture_available,
             screen_capture::screen_capture_permission_status,
             screen_capture::request_screen_capture_permission,

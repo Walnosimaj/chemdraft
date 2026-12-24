@@ -57,7 +57,7 @@ describe("eyedropper", () => {
   });
 
   it("routes by platform: native on macOS/Linux, web EyeDropper on Windows", async () => {
-    const nativeInvoke = vi.fn(async () => ({ status: "cancelled" }));
+    const nativeInvoke = vi.fn(async (_command: string, _args?: Record<string, unknown>) => ({ status: "cancelled" }));
     class Fake { async open() { return { sRGBHex: "#010203" }; } }
     await pickScreenColor({ platform: "macos", nativeAvailable: true, nativeInvoke, eyeDropper: Fake });
     await pickScreenColor({ platform: "linux", nativeAvailable: true, nativeInvoke, eyeDropper: Fake });
@@ -65,7 +65,11 @@ describe("eyedropper", () => {
     expect(nativeInvoke).toHaveBeenCalledWith("pick_screen_color");
     await expect(pickScreenColor({ platform: "windows", nativeAvailable: true, nativeInvoke, eyeDropper: Fake }))
       .resolves.toEqual({ status: "picked", hex: "#010203" });
-    expect(nativeInvoke).toHaveBeenCalledTimes(2);
+    // Windows takes the host lock around the web pick instead of the
+    // native pick command.
+    expect(nativeInvoke.mock.calls.map(([command]) => command)).toEqual([
+      "pick_screen_color", "pick_screen_color", "acquire_color_pick_lock", "release_color_pick_lock",
+    ]);
   });
 
   it("windows: an explicit null EyeDropper is a failure, not a re-detect", async () => {
@@ -202,5 +206,42 @@ describe("eyedropper", () => {
     expect(pickerAvailable({ platform: "windows", eyeDropper: null, nativeAvailable: true })).toBe(false);
     expect(pickerAvailable({ platform: "macos", eyeDropper: null, nativeAvailable: true })).toBe(true);
     expect(pickerAvailable({ platform: "linux", eyeDropper: null, nativeAvailable: false })).toBe(false);
+  });
+});
+
+describe("windows host pick lock", () => {
+  it("a denied lock fails without opening the picker", async () => {
+    let opened = false;
+    class Fake { async open() { opened = true; return { sRGBHex: "#010203" }; } }
+    const nativeInvoke = vi.fn(async (command: string) => {
+      if (command === "acquire_color_pick_lock") {
+        throw { kind: "failed", message: "A system color pick is already in progress." };
+      }
+    });
+    await expect(pickScreenColor({ platform: "windows", nativeAvailable: true, nativeInvoke, eyeDropper: Fake }))
+      .resolves.toEqual({ status: "failed", message: "A system color pick is already in progress." });
+    expect(opened).toBe(false);
+    expect(nativeInvoke).toHaveBeenCalledTimes(1);
+  });
+
+  it("release waits for open() to settle, not the timeout outcome", async () => {
+    vi.useFakeTimers();
+    try {
+      let settle!: (result: { sRGBHex: string }) => void;
+      class Hanging { open() { return new Promise<{ sRGBHex: string }>(resolve => { settle = resolve; }); } }
+      const commands: string[] = [];
+      const nativeInvoke = vi.fn(async (command: string) => { commands.push(command); });
+      const pending = pickScreenColor({ platform: "windows", nativeAvailable: true, nativeInvoke, eyeDropper: Hanging });
+      await vi.waitFor(() => expect(commands).toEqual(["acquire_color_pick_lock"]));
+      await vi.advanceTimersByTimeAsync(600_000);
+      await expect(pending).resolves.toEqual(
+        { status: "failed", message: "The system color picker closed without an answer." });
+      // Outcome resolved but picker may still be up: lock still held.
+      expect(commands).toEqual(["acquire_color_pick_lock"]);
+      settle({ sRGBHex: "#aabbcc" });
+      await vi.waitFor(() => expect(commands).toEqual(["acquire_color_pick_lock", "release_color_pick_lock"]));
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
