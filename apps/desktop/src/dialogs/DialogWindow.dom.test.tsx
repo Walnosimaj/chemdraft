@@ -603,7 +603,7 @@ it("acceptance deadline during a cancel flight does not mask the cancel failure"
   expect(container.textContent).toContain("Cancel send failed");
 });
 
-it("blank error receipt replay does not suppress the cancel failure", async () => {
+it("blank error receipt replay shows the generic action failure", async () => {
   const button = (text: string) => [...container.querySelectorAll<HTMLButtonElement>("button")].find(b => b.textContent === text)!;
   await act(async () => button("Apply").click());
   const apply = host.send.mock.calls.at(-1)![1] as DialogMessage;
@@ -702,7 +702,9 @@ it("plain cancel that is never acknowledged recovers at its deadline", async () 
   const button = (text: string) => [...container.querySelectorAll<HTMLButtonElement>("button")].find(b => b.textContent === text)!;
   host.send.mockImplementationOnce(() => new Promise(() => {}));
   await act(async () => button("Cancel").click());
-  await act(async () => { vi.advanceTimersByTime(31000); });
+  await act(async () => { vi.advanceTimersByTime(29999); });
+  expect(container.textContent).not.toContain("did not acknowledge");
+  await act(async () => { vi.advanceTimersByTime(1); });
   expect(container.textContent).toContain("did not acknowledge");
   await act(async () => button("Cancel").click());
   const cancels = host.send.mock.calls.filter(([, m]) => m.type === "action" && m.data.action === "cancel");
