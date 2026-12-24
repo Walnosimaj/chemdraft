@@ -48,6 +48,31 @@ fn hex_from_unit_rgb(red: f64, green: f64, blue: f64) -> String {
     format!("#{:02x}{:02x}{:02x}", channel(red), channel(green), channel(blue))
 }
 
+/// One native pick at a time, process-wide: the per-form guard cannot stop
+/// two dialogs (or a retry after a timeout) stacking a second system picker
+/// on a still-live first one.
+static PICK_IN_FLIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
+struct PickInFlight;
+
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
+impl PickInFlight {
+    fn acquire() -> Option<Self> {
+        use std::sync::atomic::Ordering;
+        PICK_IN_FLIGHT
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self)
+    }
+}
+
+impl Drop for PickInFlight {
+    fn drop(&mut self) {
+        PICK_IN_FLIGHT.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
 #[tauri::command]
 pub(crate) async fn pick_screen_color(
     app: tauri::AppHandle,
@@ -55,6 +80,15 @@ pub(crate) async fn pick_screen_color(
     // Only the macOS implementation needs the handle (main-thread dispatch).
     #[cfg(not(target_os = "macos"))]
     let _ = &app;
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let _in_flight = match PickInFlight::acquire() {
+        Some(guard) => guard,
+        None => {
+            return Err(failed(
+                "A system color pick is already in progress.",
+            ))
+        }
+    };
     #[cfg(target_os = "macos")]
     {
         pick_macos(app).await
@@ -173,35 +207,53 @@ async fn pick_linux() -> Result<PickColorResponse, PickColorError> {
         .trim_start_matches(':')
         .replace('.', "_");
     let request_path = format!("/org/freedesktop/portal/desktop/request/{sender}/{token}");
-    let request = Proxy::new(
-        &connection,
-        "org.freedesktop.portal.Desktop",
-        request_path.as_str(),
-        "org.freedesktop.portal.Request",
-    )
-    .await
-    .map_err(|error| failed(format!("The desktop portal is unavailable: {error}")))?;
-    let mut responses = request
-        .receive_signal("Response")
+    // Every portal round-trip is bounded: zbus has no default reply timeout,
+    // and an unbounded wait here locks the dialog with Cancel disabled.
+    let setup = async {
+        let request = Proxy::new(
+            &connection,
+            "org.freedesktop.portal.Desktop",
+            request_path.as_str(),
+            "org.freedesktop.portal.Request",
+        )
+        .await?;
+        let responses = request.receive_signal("Response").await?;
+        let portal = Proxy::new(
+            &connection,
+            "org.freedesktop.portal.Desktop",
+            "/org/freedesktop/portal/desktop",
+            "org.freedesktop.portal.Screenshot",
+        )
+        .await?;
+        Ok::<_, zbus::Error>((responses, portal))
+    };
+    let (mut responses, portal) = tokio::time::timeout(Duration::from_secs(10), setup)
         .await
+        .map_err(|_| failed("The desktop portal did not answer."))?
         .map_err(|error| failed(format!("The desktop portal is unavailable: {error}")))?;
-
-    let portal = Proxy::new(
-        &connection,
-        "org.freedesktop.portal.Desktop",
-        "/org/freedesktop/portal/desktop",
-        "org.freedesktop.portal.Screenshot",
-    )
-    .await
-    .map_err(|error| failed(format!("The desktop portal is unavailable: {error}")))?;
     let mut options: HashMap<&str, Value> = HashMap::new();
     options.insert("handle_token", Value::from(token.as_str()));
     // Empty parent window: ChemDraft's dialog is a utility window without a
     // portal window identifier; portals accept this and present unparented.
-    let handle: OwnedObjectPath = portal
-        .call("PickColor", &("", options))
-        .await
-        .map_err(|error| failed(format!("The desktop portal refused the color pick: {error}")))?;
+    // PickColor returns the Request handle promptly; the pick itself answers
+    // later on the Response signal.
+    let handle: OwnedObjectPath = match tokio::time::timeout(
+        Duration::from_secs(30),
+        portal.call("PickColor", &("", options)),
+    )
+    .await
+    {
+        Ok(Ok(handle)) => handle,
+        Ok(Err(error)) => {
+            return Err(failed(format!(
+                "The desktop portal refused the color pick: {error}"
+            )))
+        }
+        Err(_) => {
+            close_portal_request(&connection, &request_path).await;
+            return Err(failed("The desktop portal did not answer."));
+        }
+    };
     // A portal that ignores handle_token answers on a different Request
     // object than the one subscribed above; waiting would hang the dialog.
     if handle.as_str() != request_path {
@@ -328,6 +380,14 @@ mod tests {
         );
     }
 
+    #[test]
+    fn only_one_native_pick_runs_at_a_time() {
+        let first = PickInFlight::acquire().expect("first pick acquires");
+        assert!(PickInFlight::acquire().is_none());
+        drop(first);
+        assert!(PickInFlight::acquire().is_some());
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn portal_response_codes_distinguish_pick_cancel_and_failure() {
@@ -338,7 +398,7 @@ mod tests {
         let color = Structure::from((0.2, 0.4, 0.6));
         results.insert(
             "color".to_string(),
-            OwnedValue::try_from(Value::Structure(color)).unwrap(),
+            OwnedValue::from(Value::Structure(color)),
         );
         assert_eq!(
             portal_outcome(0, &results).unwrap(),
@@ -358,7 +418,7 @@ mod tests {
         let nan_color = Structure::from((f64::NAN, 0.4, 0.6));
         nan_results.insert(
             "color".to_string(),
-            OwnedValue::try_from(Value::Structure(nan_color)).unwrap(),
+            OwnedValue::from(Value::Structure(nan_color)),
         );
         assert!(portal_outcome(0, &nan_results).is_err());
     }

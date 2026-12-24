@@ -31,6 +31,7 @@ describe("CustomColorForm eyedropper", () => {
     let outcome: PickColorOutcome = { status: "picked", hex: "#336699" };
     await render({ onSubmit: submit, pickColor: async () => outcome });
 
+    button("Eyedropper").focus();
     await act(async () => button("Eyedropper").click());
     // No "Use this color" step: the pick is already in the form.
     expect(inputs()).toEqual(["#336699"]);
@@ -50,9 +51,18 @@ describe("CustomColorForm eyedropper", () => {
     expect(inputs()).toEqual(["#336699"]);
     expect(element.querySelector('[role="alert"]')?.textContent).toContain("could not be opened");
 
-    // OK after a pick submits the picked color.
+    // Manual edit clears the stale pick notice/error.
+    const hex = element.querySelector<HTMLInputElement>("input")!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(hex, "#000000");
+      hex.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(element.querySelector('[role="alert"]')).toBeNull();
+    expect(element.querySelector('[role="status"]')?.textContent).toBe("");
+
+    // OK submits the form's current color.
     await act(async () => button("OK").click());
-    expect(submit).toHaveBeenCalledWith("#336699");
+    expect(submit).toHaveBeenCalledWith("#000000");
   });
 
   it("applies a pick in the current RGB and CMYK modes", async () => {
@@ -76,6 +86,7 @@ describe("CustomColorForm eyedropper", () => {
     const pending = new Promise<PickColorOutcome>((_resolve, rej) => { reject = rej; });
     await render({ platform: "linux", onCancel: cancel, pickColor: () => pending });
 
+    button("Eyedropper").focus();
     await act(async () => button("Eyedropper").click());
     // Mid-pick: everything is locked so the pick cannot land in a changed
     // form or outlive its dialog.
@@ -99,6 +110,11 @@ describe("CustomColorForm eyedropper", () => {
     expect(button("Eyedropper").disabled).toBe(false);
     expect(button("Cancel").disabled).toBe(false);
     expect(document.activeElement).toBe(button("Eyedropper"));
+    // Guard is gone once picking ends: Esc reaches the form and cancels.
+    await act(async () => {
+      button("Eyedropper").dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    });
+    expect(cancel).toHaveBeenCalledTimes(1);
   });
 
   it("survives a synchronously throwing picker and a double-click", async () => {
@@ -107,11 +123,13 @@ describe("CustomColorForm eyedropper", () => {
     expect(element.querySelector('[role="alert"]')?.textContent).toContain("could not be opened");
     expect(button("Eyedropper").disabled).toBe(false);
 
-    const pick = vi.fn(() => new Promise<PickColorOutcome>(resolve =>
-      setTimeout(() => resolve({ status: "cancelled" }), 0)));
+    let settle!: (outcome: PickColorOutcome) => void;
+    const pick = vi.fn(() => new Promise<PickColorOutcome>(resolve => { settle = resolve; }));
     await render({ pickColor: pick });
     await act(async () => { button("Eyedropper").click(); button("Eyedropper").click(); });
     expect(pick).toHaveBeenCalledTimes(1);
+    await act(async () => settle({ status: "cancelled" }));
+    expect(button("Eyedropper").disabled).toBe(false);
   });
 
   it("hides the button when no picker exists on the platform", async () => {

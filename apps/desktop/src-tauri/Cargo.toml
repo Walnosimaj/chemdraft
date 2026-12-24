@@ -146,7 +146,7 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = [
   "NSControl", "NSEvent", "NSGraphics",
   "NSMenu", "NSMenuItem", "NSOpenPanel", "NSPasteboard", "NSResponder", "NSRunningApplication",
   "NSSavePanel", "NSScrollView", "NSText",
-  "NSTextContainer", "NSTextView", "NSView", "NSWindow", "block2",
+  "NSTextContainer", "NSTextView", "NSView", "NSWindow", "block2", "objc2-core-foundation",
 ] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSArray", "NSBundle", "NSData", "NSString", "NSGeometry", "NSNotification", "NSOperation", "NSProcessInfo", "NSTimer", "NSURL", "block2"] }
 objc2-web-kit = { version = "0.3.2", default-features = false, features = ["WKWebView", "objc2-app-kit"] }

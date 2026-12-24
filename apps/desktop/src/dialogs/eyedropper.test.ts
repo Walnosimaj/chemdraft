@@ -66,11 +66,14 @@ describe("eyedropper", () => {
   });
 
   it("detects the dialog platform, Linux included", () => {
-    for (const [platform, expected] of [["MacIntel", "macos"], ["Linux x86_64", "linux"], ["Win32", "windows"], ["", "windows"]] as const) {
-      vi.stubGlobal("navigator", { platform });
-      expect(detectDialogPlatform()).toBe(expected);
+    try {
+      for (const [platform, expected] of [["MacIntel", "macos"], ["Linux x86_64", "linux"], ["Win32", "windows"], ["", "windows"]] as const) {
+        vi.stubGlobal("navigator", { platform });
+        expect(detectDialogPlatform()).toBe(expected);
+      }
+    } finally {
+      vi.unstubAllGlobals();
     }
-    vi.unstubAllGlobals();
   });
 
   it("windows: undefined EyeDropper dep detects, like pickerAvailable", async () => {
@@ -97,6 +100,22 @@ describe("eyedropper", () => {
     class Fake { async open() { return { sRGBHex: "#010203" }; } }
     expect(detectEyeDropper({ EyeDropper: Fake })).toBe(Fake);
     expect(detectEyeDropper({ EyeDropper: 42 as never })).toBeNull();
+  });
+
+  it("web picker: abort signal is forwarded and aborts as a cancellation", async () => {
+    let seen: AbortSignal | undefined;
+    class Fake {
+      open(options?: { signal?: AbortSignal }) {
+        seen = options?.signal;
+        return new Promise<{ sRGBHex: string }>((_resolve, reject) =>
+          seen?.addEventListener("abort", () => reject(new DOMException("abort", "AbortError"))));
+      }
+    }
+    const abort = new AbortController();
+    const pending = pickScreenColor({ platform: "windows", eyeDropper: Fake, signal: abort.signal });
+    expect(seen).toBe(abort.signal);
+    abort.abort();
+    await expect(pending).resolves.toEqual({ status: "cancelled" });
   });
 
   it("availability follows the platform picker", () => {

@@ -27,11 +27,12 @@ export function CustomColorForm({ initial, onSubmit, onCancel, onClear, onReady,
   const restorePickerFocus = useRef(false);
   // Runs after the button re-enables; focusing it while still disabled is a no-op.
   useEffect(() => {
-    if (!picking && restorePickerFocus.current) {
-      restorePickerFocus.current = false;
-      pickerButton.current?.focus();
-    }
-  }, [picking]);
+    if (picking || busy || !restorePickerFocus.current) return;
+    restorePickerFocus.current = false;
+    // Only reclaim focus that fell to <body> when the controls disabled;
+    // never steal it from wherever the user has since put it.
+    if (document.activeElement === document.body) pickerButton.current?.focus();
+  }, [picking, busy]);
   const pickAbort = useRef<AbortController | null>(null);
   const mounted = useRef(true);
   useEffect(() => {
@@ -48,6 +49,7 @@ export function CustomColorForm({ initial, onSubmit, onCancel, onClear, onReady,
   useEffect(() => {
     if (!picking) return;
     const guard = (event: KeyboardEvent) => {
+      if (event.isComposing || event.keyCode === 229) return;
       const modifier = platform === "macos" ? event.metaKey : event.ctrlKey;
       if (event.key === "Escape" || modifier && event.key.toLowerCase() === "w") {
         event.preventDefault(); event.stopPropagation();
@@ -76,16 +78,18 @@ export function CustomColorForm({ initial, onSubmit, onCancel, onClear, onReady,
       <label>Color mode<select className="native-dialog-panel-select" autoFocus value={mode} disabled={busy || picking} onChange={event => {
         if (!parsed.ok) return;
         const next = event.target.value as Mode; setMode(next); setValues(valuesFor(next, parsed.hex));
+        setPickNotice(null); setPickError(null);
       }}>{(["Hex", "RGB", "CMYK"] as const).map(value => <option key={value}>{value}</option>)}</select></label>
       <div className="cd-page-size-fields">{labels.map((label, index) => <label key={label}>{label}<input type="text" inputMode={mode === "Hex" ? "text" : "decimal"}
         value={values[index]} disabled={busy || picking} aria-invalid={!parsed.ok} aria-describedby="custom-color-error" onChange={event => {
           setValues(current => current.map((value, i) => i === index ? event.target.value : value));
+          setPickNotice(null); setPickError(null);
         }} /></label>)}</div>
       <div className="custom-color-preview" role="img" aria-label={`Color preview: ${parsed.ok ? parsed.hex : "invalid color"}`}
         style={{ backgroundColor: parsed.ok ? parsed.hex : "transparent" }} />
       {showPicker && <button ref={pickerButton} type="button" disabled={busy || picking} aria-busy={picking} onClick={() => {
         if (pickingRef.current) return;
-        pickingRef.current = true; setPicking(true); setPickError(null); setPickNotice(null);
+        pickingRef.current = true; setPicking(true); setPickError(null); setPickNotice("Picking a color…");
         const modeAtPick = mode;
         const abort = new AbortController();
         pickAbort.current = abort;
@@ -104,13 +108,15 @@ export function CustomColorForm({ initial, onSubmit, onCancel, onClear, onReady,
             if (outcome.status === "picked") {
               setValues(valuesFor(modeAtPick, outcome.hex));
               setPickNotice(`Picked ${outcome.hex}.`);
-            } else if (outcome.status === "failed") setPickError(outcome.message);
+            } else if (outcome.status === "cancelled") setPickNotice("Picking cancelled.");
+            else { setPickNotice(null); setPickError(outcome.message); }
             // Disabling the button dropped focus to <body>; restore it once
             // re-enabled so keyboard flow (Esc, Tab) works without a click.
             restorePickerFocus.current = true;
           });
       }}>{picking ? "Picking…" : "Eyedropper"}</button>}
-      {pickNotice !== null && <p role="status">{pickNotice}</p>}
+      {/* Always mounted so live-region announcements register. */}
+      <p role="status">{pickNotice ?? ""}</p>
       {pickError !== null && <p role="alert">{pickError}</p>}
       {mode === "CMYK" && <p>{CMYK_APPROXIMATION_NOTE}</p>}
       <p id="custom-color-error" role="status">{error ?? (!parsed.ok ? parsed.message : "")}</p>

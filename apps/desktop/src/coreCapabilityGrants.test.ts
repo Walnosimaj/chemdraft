@@ -61,7 +61,8 @@ describe("core capability grants", () => {
     const directory = new URL("../src-tauri/capabilities/", import.meta.url);
     const grants = readdirSync(directory).filter(name => name.endsWith(".json")).map(name => ({
       name, capability: JSON.parse(readFileSync(new URL(name, directory), "utf8")) as {
-        windows?: string[]; webviews?: string[]; platforms?: string[]; remote?: unknown;
+        identifier?: string; windows?: string[]; webviews?: string[]; platforms?: string[];
+        remote?: unknown; local?: boolean;
         permissions: (string | { identifier: string })[];
       }
     }));
@@ -72,13 +73,16 @@ describe("core capability grants", () => {
       (typeof permission === "string" ? permission : permission.identifier) === "allow-pick-screen-color"));
     expect(owners.map(({ name }) => name)).toEqual(["color-picker.json"]);
     const owner = owners[0]!.capability;
+    expect(owner.identifier).toBe("color-picker");
     expect(owner.windows).toEqual(["dialog-main-customColor-*"]);
     expect(owner.platforms).toEqual(["macOS", "linux"]);
     expect(owner.webviews).toBeUndefined();
     expect(owner.remote).toBeUndefined();
+    expect(owner.local).toBeUndefined();
     expect(owner.permissions).toEqual(["allow-pick-screen-color"]);
     const rust = readFileSync(new URL("../src-tauri/src/lib.rs", import.meta.url), "utf8");
-    const handlers = rust.slice(rust.indexOf("generate_handler!["), rust.indexOf(".build(tauri::generate_context!"));
+    const handlerStart = rust.indexOf("generate_handler![");
+    const handlers = rust.slice(handlerStart, rust.indexOf("\n        ])", handlerStart));
     expect(handlers).toContain("color_picker::pick_screen_color,");
     const build = readFileSync(new URL("../src-tauri/build.rs", import.meta.url), "utf8");
     expect(build).toContain('"pick_screen_color",');
