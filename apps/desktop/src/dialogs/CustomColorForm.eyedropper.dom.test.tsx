@@ -48,6 +48,7 @@ describe("CustomColorForm eyedropper", () => {
     await act(async () => button("Eyedropper").click());
     expect(inputs()).toEqual(["#336699"]);
     expect(element.querySelector('[role="alert"]')).toBeNull();
+    expect(element.querySelector('[role="status"]')?.textContent).toContain("Picking cancelled.");
 
     outcome = { status: "failed", message: "The system color picker could not be opened." };
     await act(async () => button("Eyedropper").click());
@@ -183,6 +184,7 @@ describe("CustomColorForm eyedropper", () => {
     expect(button("Cancel").disabled).toBe(true);
     // Closing locks the whole form, not just Cancel/Eyedropper.
     expect(button("OK").disabled).toBe(true);
+    expect(button("Clear").disabled).toBe(true);
     expect(element.querySelector("select")!.disabled).toBe(true);
     expect(element.querySelector("input")!.disabled).toBe(true);
     await act(async () => button("Eyedropper").click());

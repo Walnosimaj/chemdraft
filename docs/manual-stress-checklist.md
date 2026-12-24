@@ -1916,7 +1916,7 @@ whole-molecule cleanup with the existing behavior, and check save/reopen and exp
   Reopen it and check that the text, style runs and colors survive.
 - Open a Custom Color slot and choose Eyedropper: the system picker appears (macOS sampler,
   Windows webview picker, Linux desktop portal), with no screen-recording permission prompt.
-  Pick a color outside ChemDraft: it lands straight in the form in the current Hex/RGB/CMYK
+  Pick a known color outside ChemDraft (e.g. a solid swatch of known hex) and compare the exact value: it lands straight in the form in the current Hex/RGB/CMYK
   mode, with no confirmation step; OK then commits the picked color and Cancel discards it.
   While the picker is up the whole form is locked ("Picking…", mode select, inputs,
   Clear/Cancel/OK disabled) and Cmd/Ctrl+W does not close the dialog. Choose Eyedropper again and
@@ -1936,7 +1936,12 @@ whole-molecule cleanup with the existing behavior, and check save/reopen and exp
   closes). With a pick up in one Custom Color
   dialog, start one in another tab's dialog: it reports a pick is already in progress
   instead of stacking. Force a picker failure on macOS and Windows too (not just Linux):
-  each shows its message in the dialog, distinct from an Esc cancel.
+  each shows its message in the dialog, distinct from an Esc cancel. (Fault-injection
+  items above — portal-close failure, Cancel/Close send failure, forced picker failure,
+  600 s timeouts — need a shortened-timeout/fault-injected build or a stopped portal;
+  they are not reachable from the stock UI.) Also spot-check the shared cancel paths
+  this slice touched: Skip tour during a pending tour command, Cancel during a pending
+  export, and Cancel during a pending page-size apply each leave the dialog usable.
 
 ### Double and triple bond tools
 

@@ -43,6 +43,14 @@ describe("eyedropper", () => {
     expect(outcome).toEqual({ status: "failed", message: "The desktop portal refused the color pick." });
   });
 
+  it("native picker: blank error messages map to the generic failure", async () => {
+    for (const thrown of ["", "  ", { message: "" }, { kind: "failed", message: " " }]) {
+      const outcome = await pickWithNativePicker(async () => { throw thrown; });
+      expect(outcome.status).toBe("failed");
+      if (outcome.status === "failed") expect(outcome.message.trim()).not.toBe("");
+    }
+  });
+
   it("native picker: malformed results are failures", async () => {
     expect((await pickWithNativePicker(async () => ({ status: "picked", hex: "red" }))).status).toBe("failed");
     expect((await pickWithNativePicker(async () => null)).status).toBe("failed");

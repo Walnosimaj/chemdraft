@@ -70,12 +70,16 @@ describe("core capability grants", () => {
     // cross-check skips it; pin the whole grant here instead. A typo in the
     // window pattern would ACL-deny every macOS/Linux pick.
     const owners = grants.filter(({ capability }) => capability.permissions.some(permission =>
-      (typeof permission === "string" ? permission : permission.identifier) === "allow-pick-screen-color"));
+      (typeof permission === "string" ? permission : permission.identifier).includes("allow-pick-screen-color")));
     expect(owners.map(({ name }) => name)).toEqual(["color-picker.json"]);
+    // No TOML capability may grant/deny it either (JSON scan above misses those).
+    for (const name of readdirSync(directory).filter(name => name.endsWith(".toml"))) {
+      expect(readFileSync(new URL(name, directory), "utf8")).not.toContain("pick-screen-color");
+    }
     // No deny grant may exist for this command (denies ignore window patterns,
     // so one in a macOS/Linux capability would break every pick).
     const deniers = grants.filter(({ capability }) => capability.permissions.some(permission =>
-      (typeof permission === "string" ? permission : permission.identifier) === "deny-pick-screen-color"));
+      (typeof permission === "string" ? permission : permission.identifier).includes("deny-pick-screen-color")));
     expect(deniers).toEqual([]);
     const owner = owners[0]!.capability;
     expect(owner.identifier).toBe("color-picker");

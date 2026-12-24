@@ -165,8 +165,8 @@ function DialogWindowContent({ hostId }: { hostId: string }) {
         else pending.reject(new Error(message.data.error ?? "Preview unavailable"));
       } else if (latest && cancellationRequested.current && message.requestId === cancellationRequestId.current && message.requestId !== pendingRequestId.current && sameDialog(message, latest) && message.type === "result") {
         // The cancel was delivered but the owner failed to settle it and
-        // published an error receipt under the cancel's own id (guided tour
-        // interrupting a pending action): recover like a failed cancel send.
+        // published an error receipt under the cancel's own id: recover like a
+        // failed cancel send.
         // An "accepted" for the cancel itself needs no action.
         if (message.data.status === "error") {
           failCancellationRef.current?.(new Error(message.data.error ?? "Cancel failed"), actionPending.current);
@@ -178,6 +178,7 @@ function DialogWindowContent({ hostId }: { hostId: string }) {
       } else if (latest && (!cancellationRequested.current || message.requestId === cancellationRequestId.current) && sameDialog(message, latest) && message.type === "result" && message.requestId === pendingRequestId.current) {
         if (message.data.status === "accepted") {
           clearTimeout(actionTimer.current);
+          deadlineFiredDuringCancel.current = false;
           setError(undefined);
           return;
         }
@@ -186,6 +187,7 @@ function DialogWindowContent({ hostId }: { hostId: string }) {
           return;
         }
         clearTimeout(actionTimer.current);
+        deadlineFiredDuringCancel.current = false;
         if (message.data.status === "exported") setExported(true);
         if (latest.dialogKind === "export" && message.data.status === "exported" && !message.data.notice) {
           // The owner sends a notice for every warning-bearing export. Close clean exports
@@ -227,12 +229,12 @@ function DialogWindowContent({ hostId }: { hostId: string }) {
       await sendFit(fit);
       if (fitElement && generation === contentGeneration.current && contentHost.current === hostId && fitElement.isConnected) {
         contentObservation.current = observeDialogContent(fitElement, fit, next => {
-          void sendFit(next).catch(e => setError(String(e)));
+          void sendFit(next).catch(e => { if (!cancellationRequested.current) setError(String(e)); });
         });
       }
     });
     if (perfProbe) void sending.then(() => perfHook(() => perfSurfaceReady("main", snapshot.sessionId, "dialog-open"))).catch(() => undefined);
-    void sending.catch(e => setError(String(e)));
+    void sending.catch(e => { if (!cancellationRequested.current) setError(String(e)); });
   }, [hostId, snapshot]);
   useEffect(() => {
     if (snapshot?.dialogKind !== "arrangementSpacing") return;

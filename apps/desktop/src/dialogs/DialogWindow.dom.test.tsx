@@ -642,3 +642,19 @@ it("guided tour: unacknowledged Skip surfaces deadline error and can retry", asy
   const cancels = host.send.mock.calls.filter(([, m]) => m.type === "action" && m.data.action === "cancel");
   expect(cancels).toHaveLength(2);
 });
+
+it("replays queued receipts in order; accepted replay gets no spurious deadline", async () => {
+  const button = (text: string) => [...container.querySelectorAll<HTMLButtonElement>("button")].find(b => b.textContent === text)!;
+  await act(async () => button("Apply").click());
+  const apply = host.send.mock.calls.at(-1)![1] as DialogMessage;
+  let rejectCancel!: (e: Error) => void;
+  host.send.mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectCancel = reject; }));
+  await act(async () => button("Cancel").click());
+  await act(async () => host.receive!({ ...snapshot, type: "result", requestId: apply.requestId, data: { status: "accepted" } }));
+  await act(async () => { vi.advanceTimersByTime(11000); });
+  await act(async () => rejectCancel(new Error("Cancel send failed")));
+  expect(container.textContent).toContain("Cancel send failed");
+  await act(async () => { vi.advanceTimersByTime(11000); });
+  expect(container.textContent).not.toContain("did not acknowledge");
+  expect(container.textContent).toContain("Cancel send failed");
+});
