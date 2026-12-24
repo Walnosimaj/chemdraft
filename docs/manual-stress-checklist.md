@@ -1938,8 +1938,11 @@ whole-molecule cleanup with the existing behavior, and check save/reopen and exp
   (WebView2 158) shows "could not be opened" as a failure, not a cancel; verify on the
   current runtime. On Windows with no webview EyeDropper, no Eyedropper
   button shows. Close the dialog window itself mid-pick (titlebar/menu), reopen, and pick
-  again: no second system picker stacks on the first. On Windows the abandoned pick is
-  aborted with the dialog, so picking again works immediately. On macOS the abandoned
+  again: no second system picker stacks on the first. On Windows closing the
+  dialog aborts the pick only if the webview unmounts cleanly; if the host
+  destroys it, the lease is held until expiry, so the reopened dialog may
+  report a pick is already in progress (bounded by the 900 s lease) instead
+  of picking again immediately — either outcome is correct, stacking is not. On macOS the abandoned
   pick stays in flight until the sampler itself answers — the 600 s timeout only ends
   the wait, it does not release the pick — so the reopened dialog reports a pick is
   already in progress instead of picking again. Bounded exception on every platform:

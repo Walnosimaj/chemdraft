@@ -346,8 +346,13 @@ export function parseDialogMessage(value: unknown): DialogMessage | undefined {
   } catch { return undefined; }
 }
 export function sameDialog(message: DialogEnvelope, snapshot: DialogEnvelope): boolean {
+  return sameDialogExceptRevision(message, snapshot) && message.snapshotRevision === snapshot.snapshotRevision;
+}
+/** Identity without revision: for receipts validated at queue time and
+ * replayed after the owner published a newer snapshot revision. */
+export function sameDialogExceptRevision(message: DialogEnvelope, snapshot: DialogEnvelope): boolean {
   return message.ownerWindowId === snapshot.ownerWindowId && message.documentTabId === snapshot.documentTabId &&
-    message.dialogKind === snapshot.dialogKind && message.sessionId === snapshot.sessionId && message.snapshotRevision === snapshot.snapshotRevision;
+    message.dialogKind === snapshot.dialogKind && message.sessionId === snapshot.sessionId;
 }
 /** Envelope consistency check for Rust channel deliveries. Sender fields alone are not authentication. */
 export function validateDialogDelivery(value: unknown, sender: string, snapshot: DialogEnvelope, label: string): DialogMessage | undefined {

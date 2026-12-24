@@ -416,7 +416,7 @@ async fn pick_linux(in_flight: PickInFlight) -> Result<PickColorResponse, PickCo
         Err(_) => {
             supervise_portal_cleanup(connection, request_path, Some(responses), in_flight, false);
             return Err(failed(
-                "The system color picker did not answer in time; it is being closed before another pick can start.",
+                "The system color picker did not answer in time; it is being closed, so wait before picking again.",
             ));
         }
     };
@@ -489,13 +489,26 @@ async fn close_portal_request(connection: &zbus::Connection, path: &str) -> Port
         Ok(Err(error)) => {
             // A request that no longer exists has already ended; only
             // other errors leave the interaction possibly live. Match the
-            // missing-object errors specifically: a bare UnknownMethod /
+            // structured error name, not substrings: a bare UnknownMethod /
             // UnknownInterface can also mean a live, nonconforming Request
-            // object without Close, which must stay supervised. (GDBus
+            // object without Close, which must stay supervised, and detail
+            // text mentioning a missing object proves nothing. GDBus
             // reports a missing object as UnknownMethod with the
-            // "Object does not exist at path" detail.)
-            let text = error.to_string();
-            if text.contains("UnknownObject") || text.contains("Object does not exist at path") {
+            // "Object does not exist at path" detail; a dead destination
+            // (portal exited) is NameHasNoOwner / ServiceUnknown.
+            let gone = match &error {
+                zbus::Error::MethodError(name, detail, _) => match name.as_str() {
+                    "org.freedesktop.DBus.Error.UnknownObject"
+                    | "org.freedesktop.DBus.Error.NameHasNoOwner"
+                    | "org.freedesktop.DBus.Error.ServiceUnknown" => true,
+                    "org.freedesktop.DBus.Error.UnknownMethod" => detail
+                        .as_deref()
+                        .is_some_and(|text| text.contains("Object does not exist at path")),
+                    _ => false,
+                },
+                _ => false,
+            };
+            if gone {
                 PortalClose::Gone
             } else {
                 PortalClose::Failed
@@ -531,14 +544,12 @@ fn supervise_portal_cleanup(
             match close_portal_request(&connection, &path).await {
                 PortalClose::Closed => return,
                 // Call-timeout path: the portal may not have exported the
-                // Request object yet, so "gone" proves nothing for a grace
-                // window — keep watching (the Response stream below) and
-                // retrying Close instead of freeing the lock while the
-                // picker is about to appear unwatched.
-                PortalClose::Gone
-                    if !request_may_not_exist_yet
-                        || tokio::time::Instant::now() >= started + Duration::from_secs(30) =>
-                {
+                // Request object yet, so "gone" never proves "ended" — it
+                // is indistinguishable from "not yet created" at any grace
+                // length. On that path only Closed, a Response/stream end,
+                // or the deadline frees the lock; otherwise a late-created
+                // picker would appear unwatched with the lock free.
+                PortalClose::Gone if !request_may_not_exist_yet => {
                     return;
                 }
                 PortalClose::Gone | PortalClose::Failed => {}

@@ -2,7 +2,7 @@ import { isEditableTarget } from "../editableTarget";
 import { useExportPreviewEnabled } from "./useExportPreviewEnabled";
 import { perfHook, perfProbe, perfSurfaceReady } from "../perf/runtime";
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
-import { detectDialogPlatform, dialogEnvelope, sameDialog, type DialogMessage } from "./dialogProtocol";
+import { detectDialogPlatform, dialogEnvelope, sameDialog, sameDialogExceptRevision, type DialogMessage } from "./dialogProtocol";
 import { sendDialogMessage, subscribeDialogHost } from "./dialogTransport";
 import { performFocusedFieldSelectAll } from "../editHistoryRouting";
 import { ReactionConditionsForm } from "./ReactionConditionsForm";
@@ -39,7 +39,9 @@ export function DialogWindow({ hostId }: { hostId: string }) {
     window.document.addEventListener("contextmenu", onMenu);
     return () => window.document.removeEventListener("contextmenu", onMenu);
   }, []);
-  return <DialogWindowContent hostId={hostId} />;
+  // Keyed by host: every piece of dialog state belongs to one host, so a
+  // host switch remounts clean instead of leaking the old dialog's state.
+  return <DialogWindowContent key={hostId} hostId={hostId} />;
 }
 
 function DialogWindowContent({ hostId }: { hostId: string }) {
@@ -184,11 +186,12 @@ function DialogWindowContent({ hostId }: { hostId: string }) {
         // Receipt for an action interrupted by Cancel: ignored if the cancel
         // lands (window closes), replayed in order if its send fails.
         interruptedReceipts.current.push(message);
-      } else if (latest && (!cancellationRequested.current || message.requestId === cancellationRequestId.current) && (replayed || sameDialog(message, latest)) && message.type === "result" && message.requestId === pendingRequestId.current) {
+      } else if (latest && (!cancellationRequested.current || message.requestId === cancellationRequestId.current) && (replayed ? sameDialogExceptRevision(message, latest) : sameDialog(message, latest)) && message.type === "result" && message.requestId === pendingRequestId.current) {
         // Replayed receipts were validated against the snapshot at queue
         // time; the owner may have published a newer revision during the
-        // cancel flight, and re-validating would drop the terminal receipt
-        // and strand busy. Queue-time validation + requestId authenticate it.
+        // cancel flight, and re-validating the revision would drop the
+        // terminal receipt and strand busy. Identity (owner/tab/kind/
+        // session) is still checked; only the revision is bypassed.
         if (message.data.status === "accepted") {
           clearTimeout(actionTimer.current);
           deadlineFiredDuringCancel.current = false;

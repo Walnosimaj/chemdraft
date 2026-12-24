@@ -86,9 +86,11 @@ describe("CustomColorForm eyedropper", () => {
 
   it("locks the form while picking, swallows Esc/Cmd+W, and survives a rejecting picker", async () => {
     const cancel = vi.fn();
+    const submit = vi.fn();
+    const clear = vi.fn();
     let reject!: (error: Error) => void;
     const pending = new Promise<PickColorOutcome>((_resolve, rej) => { reject = rej; });
-    await render({ platform: "linux", onCancel: cancel, pickColor: () => pending });
+    await render({ platform: "linux", onCancel: cancel, onSubmit: submit, onClear: clear, pickColor: () => pending });
 
     button("Eyedropper").focus();
     await act(async () => button("Eyedropper").click());
@@ -107,6 +109,25 @@ describe("CustomColorForm eyedropper", () => {
       await act(async () => { document.body.dispatchEvent(event); });
       expect(event.defaultPrevented).toBe(true);
     }
+    expect(cancel).not.toHaveBeenCalled();
+    // Same-task synthetic dispatch reaches handlers before disabled flushes;
+    // the ref guards must hold mode/values and block Clear/OK/Cancel.
+    const select = element.querySelector("select")!;
+    const hex = element.querySelector<HTMLInputElement>("input")!;
+    await act(async () => {
+      select.value = "RGB";
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(hex, "#000000");
+      hex.dispatchEvent(new Event("input", { bubbles: true }));
+      for (const text of ["Clear", "OK", "Cancel"]) {
+        button(text).dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      }
+      element.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    });
+    expect(select.value).toBe("Hex");
+    expect(inputs()).toEqual(["#111111"]);
+    expect(clear).not.toHaveBeenCalled();
+    expect(submit).not.toHaveBeenCalled();
     expect(cancel).not.toHaveBeenCalled();
 
     // Browsers drop focus to <body> when the focused button disables; jsdom

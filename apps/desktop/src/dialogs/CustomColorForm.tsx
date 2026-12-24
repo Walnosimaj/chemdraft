@@ -103,14 +103,14 @@ export function CustomColorForm({ initial, onSubmit, onCancel, onClear, onReady,
       <label>Color mode<select className="native-dialog-panel-select" autoFocus value={mode} disabled={busy || picking || closing} onChange={event => {
         // Same-task dispatch can reach here before disabled flushes; a mode
         // change mid-pick would strand the picked values under wrong labels.
-        if (pickingRef.current || closingRef.current || busy) return;
+        if (pickingRef.current || closingRef.current || submitting.current || busy) return;
         if (!parsed.ok) return;
         const next = event.target.value as Mode; setMode(next); setValues(valuesFor(next, parsed.hex));
         setPickNotice(null); setPickError(null);
       }}>{(["Hex", "RGB", "CMYK"] as const).map(value => <option key={value}>{value}</option>)}</select></label>
       <div className="cd-page-size-fields">{labels.map((label, index) => <label key={label}>{label}<input type="text" inputMode={mode === "Hex" ? "text" : "decimal"}
         value={values[index]} disabled={busy || picking || closing} aria-invalid={!parsed.ok} aria-describedby="custom-color-error" onChange={event => {
-          if (pickingRef.current || closingRef.current || busy) return;
+          if (pickingRef.current || closingRef.current || submitting.current || busy) return;
           setValues(current => current.map((value, i) => i === index ? event.target.value : value));
           setPickNotice(null); setPickError(null);
         }} /></label>)}</div>

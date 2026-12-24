@@ -339,4 +339,18 @@ describe("windows host pick lock", () => {
       .resolves.toEqual({ status: "picked", hex: "#010203" });
   });
 
+  it("a never-settling release cannot lock the outcome past its bound", async () => {
+    vi.useFakeTimers();
+    try {
+      class Fake { async open() { return { sRGBHex: "#010203" }; } }
+      const nativeInvoke = vi.fn((command: string) =>
+        command === "release_color_pick_lock" ? new Promise<void>(() => {}) : Promise.resolve());
+      const pending = pickScreenColor({ platform: "windows", nativeAvailable: true, nativeInvoke, eyeDropper: Fake });
+      await vi.advanceTimersByTimeAsync(2_000);
+      await expect(pending).resolves.toEqual({ status: "picked", hex: "#010203" });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
 });

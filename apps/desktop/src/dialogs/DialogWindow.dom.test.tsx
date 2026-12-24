@@ -476,6 +476,31 @@ it("recovers when the cancel send fails: error shows and Cancel can retry", asyn
   expect(cancels()).toHaveLength(2);
 });
 
+it("a blank cancel-send rejection still surfaces a generic error and Cancel retries", async () => {
+  const button = (text: string) => [...container.querySelectorAll<HTMLButtonElement>("button")].find(b => b.textContent === text)!;
+  host.send.mockRejectedValueOnce(new Error("  "));
+  await act(async () => button("Cancel").click());
+  // A blank error would strand forms that unlatch only on a truthy error.
+  expect(container.textContent).toContain("Cancel failed");
+  await act(async () => button("Cancel").click());
+  expect(host.send.mock.calls.filter(([, m]) => m.type === "action" && m.data.action === "cancel")).toHaveLength(2);
+});
+
+it("a blank clean-export auto-close rejection surfaces a generic error", async () => {
+  act(() => root.unmount()); root = createRoot(container);
+  await act(async () => root.render(createElement(DialogWindow, { hostId: "export-host" })));
+  const exportSnapshot: Extract<DialogMessage, { type: "snapshot" }> = { ...snapshot, dialogKind: "export", sessionId: "export-blank-close", data: { title: "Origin", options: exportFixture() } };
+  await act(async () => { host.receive!(exportSnapshot); await import("./ExportForm"); });
+  const button = (text: string) => [...container.querySelectorAll<HTMLButtonElement>("button")].find(b => b.textContent === text)!;
+  await act(async () => button("Export").click());
+  const action = host.send.mock.calls.at(-1)![1] as DialogMessage;
+  host.send.mockRejectedValueOnce(new Error("  "));
+  await act(async () => host.receive!({ ...exportSnapshot, type: "result", requestId: action.requestId, data: { status: "exported" } }));
+  expect(container.querySelector('[role="alert"]')?.textContent).toContain("Cancel failed");
+  await act(async () => button("Close").click());
+  expect(host.send).toHaveBeenLastCalledWith("export-host", expect.objectContaining({ data: { action: "cancel" } }));
+});
+
 it("cancel interrupting a pending action keeps it pending when the cancel send fails", async () => {
   const button = (text: string) => [...container.querySelectorAll<HTMLButtonElement>("button")].find(b => b.textContent === text)!;
   await act(async () => button("Apply").click());

@@ -74,13 +74,16 @@ export async function pickWithWebEyeDropper(
   // unlock and re-pick into a lease whose release is still in flight; a
   // throwing/rejecting onSettled must never skip cleanup or leak.
   const settle = async (): Promise<void> => {
+    let bound: ReturnType<typeof setTimeout> | undefined;
     try {
       await Promise.race([
         Promise.resolve(onSettled?.()),
-        new Promise<void>(resolve => setTimeout(resolve, 2_000)),
+        new Promise<void>(resolve => { bound = setTimeout(resolve, 2_000); }),
       ]);
     } catch {
       // Release is best-effort; the host lease expiry is the backstop.
+    } finally {
+      clearTimeout(bound);
     }
   };
   if (!ctor) {
@@ -149,7 +152,14 @@ export async function pickWithWebEyeDropper(
     await settle();
     return outcome;
   });
-  return Promise.race([settled, timeout]);
+  // Race the pick itself against the timeout, not the settled wrapper:
+  // a pick that answers just before the deadline must not lose its color
+  // to a slow lock release. If the pick won, wait for release to land
+  // before resolving; if the timeout won, return now (settled still
+  // releases flag/lease when open() eventually answers).
+  const outcome = await Promise.race([pick, timeout]);
+  if (!timedOut) await settled;
+  return outcome;
 }
 
 export type NativePickInvoke = (command: string, args?: Record<string, unknown>) => Promise<unknown>;
@@ -223,7 +233,13 @@ export async function pickScreenColor(deps: PickerDeps): Promise<PickColorOutcom
     // not open a picker for it (a pre-aborted signal should reject, but
     // the picker must not outlive the dialog if it presents anyway).
     if (deps.signal?.aborted) {
-      await release();
+      // Bounded like every other release path.
+      let bound: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([release(), new Promise<void>(resolve => { bound = setTimeout(resolve, 2_000); })]);
+      } finally {
+        clearTimeout(bound);
+      }
       return { status: "cancelled" };
     }
     return pickWithWebEyeDropper(ctor, deps.signal, undefined, release);
