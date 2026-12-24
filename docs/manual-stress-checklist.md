@@ -1922,8 +1922,9 @@ whole-molecule cleanup with the existing behavior, and check save/reopen and exp
   press Esc (each platform): the form is unchanged and still open, with focus back on the
   Eyedropper button. On Linux with no portal running, the failure is shown in the dialog
   instead of looking like a cancel. On Windows with no webview EyeDropper, no Eyedropper
-  button shows. Close the dialog window itself mid-pick (titlebar/menu): the system picker
-  does not stack a second pick when the dialog reopens.
+  button shows. Close the dialog window itself mid-pick (titlebar/menu), reopen, and pick
+  again: no second system picker stacks on the first (check each platform; Linux depends
+  on the portal request closing with the window).
 
 ### Double and triple bond tools
 

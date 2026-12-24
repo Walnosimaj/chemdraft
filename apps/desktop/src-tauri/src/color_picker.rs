@@ -32,11 +32,9 @@ pub(crate) enum PickColorError {
     // the command there, so reaching it is a wiring bug worth surfacing.
     #[cfg_attr(any(target_os = "macos", target_os = "linux"), allow(dead_code))]
     Unsupported(String),
-    #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
     Failed(String),
 }
 
-#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
 fn failed(message: impl Into<String>) -> PickColorError {
     PickColorError::Failed(message.into())
 }
@@ -73,6 +71,15 @@ impl Drop for PickInFlight {
     }
 }
 
+/// Host-generated Custom Color dialog labels: `dialog-main-customColor-<slot>`.
+/// Must stay in step with the capability's window pattern.
+fn is_custom_color_dialog_label(label: &str) -> bool {
+    match label.strip_prefix("dialog-main-customColor-") {
+        Some(slot) => !slot.is_empty() && slot.bytes().all(|byte| byte.is_ascii_digit()),
+        None => false,
+    }
+}
+
 #[tauri::command]
 pub(crate) async fn pick_screen_color(
     app: tauri::AppHandle,
@@ -80,9 +87,7 @@ pub(crate) async fn pick_screen_color(
 ) -> Result<PickColorResponse, PickColorError> {
     // Defense in depth behind the capability grant: only a Custom Color
     // dialog window (host-generated label, numeric slot) may pick.
-    let label = window.label();
-    let slot = label.strip_prefix("dialog-main-customColor-");
-    if !matches!(slot, Some(slot) if !slot.is_empty() && slot.bytes().all(|byte| byte.is_ascii_digit())) {
+    if !is_custom_color_dialog_label(window.label()) {
         return Err(failed(
             "The system color picker is only available from the Custom Color dialog.",
         ));
@@ -94,9 +99,7 @@ pub(crate) async fn pick_screen_color(
     let in_flight = match PickInFlight::acquire() {
         Some(guard) => guard,
         None => {
-            return Err(failed(
-                "A system color pick is already in progress.",
-            ))
+            return Err(failed("A system color pick is already in progress."))
         }
     };
     #[cfg(target_os = "macos")]
@@ -123,7 +126,10 @@ pub(crate) async fn pick_screen_color(
 /// sRGB before reading components, since the sampler may return a
 /// display-native color space.
 #[cfg(target_os = "macos")]
-async fn pick_macos(app: AppHandle, in_flight: PickInFlight) -> Result<PickColorResponse, PickColorError> {
+async fn pick_macos(
+    app: AppHandle,
+    in_flight: PickInFlight,
+) -> Result<PickColorResponse, PickColorError> {
     use objc2::MainThreadMarker;
     use objc2_app_kit::{NSColor, NSColorSampler, NSColorSpace};
     use std::sync::{mpsc, Mutex};
@@ -182,7 +188,7 @@ async fn pick_macos(app: AppHandle, in_flight: PickInFlight) -> Result<PickColor
     })
     .await
     .map_err(|error| failed(format!("The system color picker stopped unexpectedly: {error}")))?
-    .map_err(|_| failed("The system color picker closed without an answer."))
+    .map_err(|_| failed("The system color picker closed without an answer."))?
 }
 
 /// Linux: `org.freedesktop.portal.Screenshot.PickColor`. The portal presents
@@ -275,12 +281,12 @@ async fn pick_linux(in_flight: PickInFlight) -> Result<PickColorResponse, PickCo
     if handle.as_str() != request_path {
         // Close the orphaned interaction instead of leaving its picker up.
         // If Close fails the picker may still be live: latch the guard.
+        // Consequence: later picks report "already in progress" until the
+        // app restarts — preferable to stacking a second system picker.
         if !close_portal_request(&connection, handle.as_str()).await {
             std::mem::forget(in_flight);
         }
-        return Err(failed(
-            "The desktop portal answered on an unexpected request path.",
-        ));
+        return Err(failed("The desktop portal answered on an unexpected request path."));
     }
 
     // Same hang guard as macOS: a portal that accepts the pick and never
@@ -288,9 +294,7 @@ async fn pick_linux(in_flight: PickInFlight) -> Result<PickColorResponse, PickCo
     let message = match tokio::time::timeout(Duration::from_secs(600), responses.next()).await {
         Ok(Some(message)) => message,
         Ok(None) => {
-            return Err(failed(
-                "The desktop portal closed the color pick without an answer.",
-            ))
+            return Err(failed("The desktop portal closed the color pick without an answer."))
         }
         Err(_) => {
             if !close_portal_request(&connection, &request_path).await {
@@ -399,6 +403,22 @@ mod tests {
             serde_json::to_value(PickColorError::Unsupported("nope".to_string())).unwrap(),
             serde_json::json!({ "kind": "unsupported", "message": "nope" })
         );
+    }
+
+    #[test]
+    fn caller_label_must_be_a_custom_color_dialog() {
+        assert!(is_custom_color_dialog_label("dialog-main-customColor-1"));
+        assert!(is_custom_color_dialog_label("dialog-main-customColor-42"));
+        for label in [
+            "main",
+            "dialog-main-customColor-",
+            "dialog-main-customColor-x",
+            "dialog-main-customColor-1x",
+            "dialog-main-pageSize-1",
+            "plugin-panel-customColor-1",
+        ] {
+            assert!(!is_custom_color_dialog_label(label), "{label}");
+        }
     }
 
     #[test]

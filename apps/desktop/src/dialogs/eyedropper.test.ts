@@ -132,6 +132,15 @@ describe("eyedropper", () => {
       { status: "failed", message: "A system color pick is already in progress." });
     await expect(first).resolves.toEqual(
       { status: "failed", message: "The system color picker closed without an answer." });
+    // Flag releases once the timed-out pick settles; a later pick works.
+    class Fake { async open() { return { sRGBHex: "#010203" }; } }
+    await expect(pickWithWebEyeDropper(Fake)).resolves.toEqual({ status: "picked", hex: "#010203" });
+    // A pick already up in another dialog surfaces as the same message.
+    class Busy {
+      async open(): Promise<{ sRGBHex: string }> { throw new DOMException("busy", "InvalidStateError"); }
+    }
+    await expect(pickWithWebEyeDropper(Busy)).resolves.toEqual(
+      { status: "failed", message: "A system color pick is already in progress." });
   });
 
   it("availability follows the platform picker", () => {
