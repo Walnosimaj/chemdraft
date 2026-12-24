@@ -90,6 +90,7 @@ export async function pickWithWebEyeDropper(
     }, timeoutMs);
   });
   const pick = (async (): Promise<PickColorOutcome> => {
+    const startedAt = Date.now();
     try {
       const result = await new ctor().open({ signal: abort.signal });
       return pickedOutcome(result?.sRGBHex);
@@ -97,7 +98,20 @@ export async function pickWithWebEyeDropper(
       if (timedOut && !signal?.aborted) {
         return { status: "failed", message: "The system color picker closed without an answer." };
       }
-      if (error instanceof DOMException && error.name === "AbortError") return { status: "cancelled" };
+      if (error instanceof DOMException && error.name === "AbortError") {
+        // WebView2 runtime 158 regressed EyeDropper: open() rejects with
+        // AbortError immediately, before any picker shows (fixed in 159).
+        // A genuine Esc needs the picker to present and a human to react,
+        // which takes well over 300 ms; a near-instant AbortError with no
+        // abort from our side is that runtime failure, not a cancel. An
+        // abort we requested (dialog gone) is a cancel at any speed. The
+        // worst case for a sub-300 ms human Esc is a failure message with
+        // the form unchanged — the user just picks again.
+        if (!signal?.aborted && Date.now() - startedAt < 300) {
+          return { status: "failed", message: "The system color picker could not be opened." };
+        }
+        return { status: "cancelled" };
+      }
       if (error instanceof DOMException && error.name === "InvalidStateError") {
         return { status: "failed", message: "A system color pick is already in progress." };
       }

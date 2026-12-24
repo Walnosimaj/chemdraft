@@ -13,8 +13,24 @@ describe("eyedropper", () => {
   });
 
   it("web picker: Esc is a cancellation, not a failure", async () => {
-    class Fake { async open(): Promise<{ sRGBHex: string }> { throw new DOMException("cancel", "AbortError"); } }
+    // A human Esc lands after the picker presents (>300 ms); see the
+    // near-instant AbortError case below.
+    class Fake {
+      async open(): Promise<{ sRGBHex: string }> {
+        await new Promise(resolve => setTimeout(resolve, 350));
+        throw new DOMException("cancel", "AbortError");
+      }
+    }
     await expect(pickWithWebEyeDropper(Fake)).resolves.toEqual({ status: "cancelled" });
+  });
+
+  it("web picker: near-instant AbortError is a failure, not a cancellation", async () => {
+    // WebView2 runtime 158 rejects open() with AbortError immediately,
+    // before any picker shows; that must not masquerade as an Esc.
+    class Fake { async open(): Promise<{ sRGBHex: string }> { throw new DOMException("cancel", "AbortError"); } }
+    const outcome = await pickWithWebEyeDropper(Fake);
+    expect(outcome.status).toBe("failed");
+    if (outcome.status === "failed") expect(outcome.message).toContain("could not be opened");
   });
 
   it("web picker: other errors are failures with a message", async () => {

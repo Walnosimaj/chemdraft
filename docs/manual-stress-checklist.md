@@ -1923,7 +1923,14 @@ whole-molecule cleanup with the existing behavior, and check save/reopen and exp
   Clear/Cancel/OK disabled) and Cmd/Ctrl+W does not close the dialog. Choose Eyedropper again and
   press Esc (each platform): the form is unchanged and still open, with focus back on the
   Eyedropper button. On Linux with no portal running, the failure is shown in the dialog
-  instead of looking like a cancel. On Windows with no webview EyeDropper, no Eyedropper
+  instead of looking like a cancel. Portal backends differ on Esc: GNOME reports a
+  cancellation; wlroots/Sway (xdg-desktop-portal-wlr) surfaces Esc as portal response 2,
+  which shows the neutral "The color pick ended without a color." with the form unchanged
+  (indistinguishable from a real failure, so it is never reported as a cancel); KDE
+  reports cancelled for any failed KWin reply. Verify the Esc wording on GNOME, KDE, and
+  a wlroots compositor. On Windows, a webview runtime whose EyeDropper rejects instantly
+  (WebView2 158) shows "could not be opened" as a failure, not a cancel; verify on the
+  current runtime. On Windows with no webview EyeDropper, no Eyedropper
   button shows. Close the dialog window itself mid-pick (titlebar/menu), reopen, and pick
   again: no second system picker stacks on the first. On Windows the abandoned pick is
   aborted with the dialog, so picking again works immediately. On macOS the abandoned

@@ -44,7 +44,12 @@ fn failed(message: impl Into<String>) -> PickColorError {
 #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
 fn hex_from_unit_rgb(red: f64, green: f64, blue: f64) -> String {
     let channel = |value: f64| (value.clamp(0.0, 1.0) * 255.0).round() as u8;
-    format!("#{:02x}{:02x}{:02x}", channel(red), channel(green), channel(blue))
+    format!(
+        "#{:02x}{:02x}{:02x}",
+        channel(red),
+        channel(green),
+        channel(blue)
+    )
 }
 
 /// One system pick at a time, process-wide, on every platform: the per-form
@@ -75,7 +80,10 @@ impl PickInFlight {
                 return None;
             }
         }
-        *slot = Some(PickLease { owner: owner.clone(), acquired: std::time::Instant::now() });
+        *slot = Some(PickLease {
+            owner: owner.clone(),
+            acquired: std::time::Instant::now(),
+        });
         Some(Self { owner })
     }
 }
@@ -123,9 +131,7 @@ pub(crate) async fn pick_screen_color(
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     let in_flight = match PickInFlight::acquire(format!("{}:native", window.label())) {
         Some(guard) => guard,
-        None => {
-            return Err(failed("A system color pick is already in progress."))
-        }
+        None => return Err(failed("A system color pick is already in progress.")),
     };
     #[cfg(target_os = "macos")]
     {
@@ -143,7 +149,6 @@ pub(crate) async fn pick_screen_color(
         ))
     }
 }
-
 
 /// Windows: acquire the app-wide pick lock before opening the webview
 /// EyeDropper. The token ties release to this pick, so a late release from
@@ -256,7 +261,11 @@ async fn pick_macos(
         receiver.recv_timeout(std::time::Duration::from_secs(600))
     })
     .await
-    .map_err(|error| failed(format!("The system color picker stopped unexpectedly: {error}")))?
+    .map_err(|error| {
+        failed(format!(
+            "The system color picker stopped unexpectedly: {error}"
+        ))
+    })?
     .map_err(|_| failed("The system color picker closed without an answer."))?
 }
 
@@ -282,7 +291,10 @@ async fn pick_linux(in_flight: PickInFlight) -> Result<PickColorResponse, PickCo
         .map_err(|_| failed("The system color picker could not start securely."))?;
     let token = format!(
         "chemdraft_pick_color_{}",
-        random.iter().map(|byte| format!("{byte:02x}")).collect::<String>()
+        random
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
     );
 
     let connection = tokio::time::timeout(Duration::from_secs(10), Connection::session())
@@ -352,12 +364,7 @@ async fn pick_linux(in_flight: PickInFlight) -> Result<PickColorResponse, PickCo
         match subscribe_portal_response(&connection, handle.as_str()).await {
             Some(stream) => stream,
             None => {
-                supervise_portal_cleanup(
-                    connection,
-                    handle.as_str().to_string(),
-                    None,
-                    in_flight,
-                );
+                supervise_portal_cleanup(connection, handle.as_str().to_string(), None, in_flight);
                 return Err(failed(
                     "The desktop portal answered on an unexpected request path.",
                 ));
@@ -371,17 +378,21 @@ async fn pick_linux(in_flight: PickInFlight) -> Result<PickColorResponse, PickCo
     let message = match tokio::time::timeout(Duration::from_secs(600), responses.next()).await {
         Ok(Some(message)) => message,
         Ok(None) => {
-            return Err(failed("The desktop portal closed the color pick without an answer."))
+            return Err(failed(
+                "The desktop portal closed the color pick without an answer.",
+            ))
         }
         Err(_) => {
             supervise_portal_cleanup(connection, request_path, Some(responses), in_flight);
             return Err(failed("The system color picker closed without an answer."));
         }
     };
-    let (response, results): (u32, HashMap<String, OwnedValue>) = message
-        .body()
-        .deserialize()
-        .map_err(|error| failed(format!("The desktop portal sent an unreadable answer: {error}")))?;
+    let (response, results): (u32, HashMap<String, OwnedValue>) =
+        message.body().deserialize().map_err(|error| {
+            failed(format!(
+                "The desktop portal sent an unreadable answer: {error}"
+            ))
+        })?;
     portal_outcome(response, &results)
 }
 
@@ -477,7 +488,10 @@ fn supervise_portal_cleanup(
         let mut responses = responses;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(600);
         loop {
-            if matches!(close_portal_request(&connection, &path).await, PortalClose::Ended) {
+            if matches!(
+                close_portal_request(&connection, &path).await,
+                PortalClose::Ended
+            ) {
                 return;
             }
             if tokio::time::Instant::now() >= deadline {
@@ -501,7 +515,13 @@ fn supervise_portal_cleanup(
 }
 
 /// Portal Response codes: 0 = picked, 1 = user cancelled, anything else is
-/// a failure — never a silent cancellation.
+/// a failure — never a silent cancellation. Response 2 ("ended some other
+/// way") gets neutral wording: some backends report a user Esc that way
+/// (xdg-desktop-portal-wlr on wlroots/Sway turns its cancel into a D-Bus
+/// error, which the portal frontend surfaces as 2), and it cannot be told
+/// apart from a real failure — so it must not read as either a cancel or
+/// an alarming error. KDE's backend, by contrast, reports cancelled (1)
+/// for any failed KWin reply.
 #[cfg(target_os = "linux")]
 fn portal_outcome(
     response: u32,
@@ -518,6 +538,7 @@ fn portal_outcome(
             })
         }
         1 => Ok(PickColorResponse::Cancelled),
+        2 => Err(failed("The color pick ended without a color.")),
         other => Err(failed(format!(
             "The desktop portal ended the color pick without a color (response {other})."
         ))),
@@ -625,7 +646,12 @@ mod tests {
             portal_outcome(1, &HashMap::new()).unwrap(),
             PickColorResponse::Cancelled
         );
-        assert!(portal_outcome(2, &HashMap::new()).is_err());
+        // Response 2 is a failure with neutral wording (wlroots Esc lands
+        // here), never a cancellation.
+        assert_eq!(
+            portal_outcome(2, &HashMap::new()),
+            Err(failed("The color pick ended without a color."))
+        );
         assert!(portal_outcome(0, &HashMap::new()).is_err());
 
         // A non-finite channel is a failure, not a silently zeroed color.
