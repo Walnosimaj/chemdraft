@@ -505,6 +505,9 @@ it("replays receipts that arrive during a failing cancel send, keeping the cance
   // The replayed "accepted" clears the error; the cancel failure must still surface.
   expect(container.textContent).toContain("Cancel send failed");
   expect(button("Apply").disabled).toBe(true);
+  // The replayed "accepted" cleared the acceptance deadline: no timeout error.
+  await act(async () => { vi.advanceTimersByTime(11000); });
+  expect(container.textContent).not.toContain("did not acknowledge");
   await act(async () => host.receive!({ ...snapshot, type: "result", requestId: apply.requestId, data: { status: "error", error: "Apply failed" } }));
   expect(container.textContent).toContain("Apply failed");
   expect(button("Apply").disabled).toBe(false);
@@ -526,14 +529,21 @@ it("releases busy when both the interrupted action send and the cancel send fail
   expect(container.textContent).toContain("Cancel send failed");
 });
 
-it("surfaces a second cancel failure with the identical message", async () => {
+it("second identical cancel failure re-unlatches the Custom Color form", async () => {
+  act(() => root.unmount()); root = createRoot(container);
+  await act(async () => root.render(createElement(DialogWindow, { hostId: "color-host" })));
+  const colorSnapshot: Extract<DialogMessage, { type: "snapshot" }> = { ...snapshot, dialogKind: "customColor", sessionId: "color", data: { title: "Color", swatch: 1, slot: 1, color: "#111111" } };
+  await act(async () => { host.receive!(colorSnapshot); await import("./CustomColorForm"); });
   const button = (text: string) => [...container.querySelectorAll<HTMLButtonElement>("button")].find(b => b.textContent === text)!;
   host.send.mockRejectedValueOnce(new Error("Cancel send failed"));
   await act(async () => button("Cancel").click());
   expect(container.textContent).toContain("Cancel send failed");
+  expect(button("Cancel").disabled).toBe(false);
+  // Identical message again: only the pre-send error clear makes this surface
+  // as a change and unlatch the form a second time.
   host.send.mockRejectedValueOnce(new Error("Cancel send failed"));
   await act(async () => button("Cancel").click());
-  expect(container.textContent).toContain("Cancel send failed");
+  expect(button("Cancel").disabled).toBe(false);
   const cancels = host.send.mock.calls.filter(([, m]) => m.type === "action" && m.data.action === "cancel");
   expect(cancels).toHaveLength(2);
 });
@@ -558,4 +568,37 @@ it("guided tour: cancel interrupting a pending action replays its receipt on can
   await act(async () => rejectCancel(new Error("Cancel send failed")));
   expect(container.textContent).toContain("Finish failed");
   expect(button("Finish").disabled).toBe(false);
+});
+
+it("guided tour: owner error receipt for an interrupting cancel recovers the dialog", async () => {
+  act(() => root.unmount()); root = createRoot(container);
+  await act(async () => root.render(createElement(DialogWindow, { hostId: "tour-host" })));
+  const tourSnapshot: Extract<DialogMessage, { type: "snapshot" }> = { ...snapshot, dialogKind: "guidedTour", sessionId: "tour2", data: { title: "Tour", scheme: "chemdraw", automatic: false } };
+  await act(async () => { host.receive!(tourSnapshot); await import("../tour/TourForm"); });
+  const button = (text: string) => [...container.querySelectorAll<HTMLButtonElement>("button")].find(b => b.textContent === text)!;
+  for (let i = 0; i < 40 && ![...container.querySelectorAll("button")].some(b => b.textContent === "Finish"); i++) {
+    await act(async () => button("Next").click());
+  }
+  await act(async () => button("Finish").click());
+  await act(async () => button("Skip tour").click());
+  const cancel = host.send.mock.calls.at(-1)![1] as DialogMessage;
+  // Cancel send resolved, but the owner failed to settle it: error receipt
+  // under the cancel's own id must unlatch instead of vanishing.
+  await act(async () => host.receive!({ ...tourSnapshot, type: "result", requestId: cancel.requestId, data: { status: "error", error: "Could not close tour" } }));
+  expect(container.textContent).toContain("Could not close tour");
+  await act(async () => button("Skip tour").click());
+  const cancels = host.send.mock.calls.filter(([, m]) => m.type === "action" && m.data.action === "cancel");
+  expect(cancels).toHaveLength(2);
+});
+
+it("acceptance deadline during a cancel flight does not mask the cancel failure", async () => {
+  const button = (text: string) => [...container.querySelectorAll<HTMLButtonElement>("button")].find(b => b.textContent === text)!;
+  await act(async () => button("Apply").click());
+  let rejectCancel!: (e: Error) => void;
+  host.send.mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectCancel = reject; }));
+  await act(async () => button("Cancel").click());
+  await act(async () => { vi.advanceTimersByTime(11000); });
+  expect(container.textContent).not.toContain("did not acknowledge");
+  await act(async () => rejectCancel(new Error("Cancel send failed")));
+  expect(container.textContent).toContain("Cancel send failed");
 });

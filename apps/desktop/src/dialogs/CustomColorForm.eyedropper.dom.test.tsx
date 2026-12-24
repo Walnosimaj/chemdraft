@@ -190,6 +190,9 @@ describe("CustomColorForm eyedropper", () => {
     expect(button("Eyedropper").disabled).toBe(false);
     expect(button("Cancel").disabled).toBe(false);
     expect(document.activeElement).toBe(button("Cancel"));
+    // Retry actually fires: the closing latch fully reset, not just disabled state.
+    await act(async () => button("Cancel").click());
+    expect(cancel).toHaveBeenCalledTimes(2);
   });
 
   it("hides the button when no picker exists on the platform", async () => {

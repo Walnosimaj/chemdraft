@@ -68,6 +68,7 @@ function DialogWindowContent({ hostId }: { hostId: string }) {
   const cancellationRequestId = useRef<string | undefined>(undefined);
   const interruptedSendFailed = useRef(false);
   const messageHandler = useRef<((message: DialogMessage) => void) | undefined>(undefined);
+  const failCancellationRef = useRef<((e: unknown, interrupted: boolean) => void) | undefined>(undefined);
   const readySession = useRef<string | undefined>(undefined);
   const contentObservation = useRef<(() => void) | undefined>(undefined);
   const contentGeneration = useRef(0);
@@ -80,7 +81,11 @@ function DialogWindowContent({ hostId }: { hostId: string }) {
     clearTimeout(actionTimer.current);
     actionTimer.current = setTimeout(() => {
       // Missing acceptance must never retry a mutation automatically. Cancel remains available.
-      setError("The drawing did not acknowledge this action. Close this window to continue; the action was not retried.");
+      // While a cancel send is in flight, surfacing this would unlatch the
+      // form's closing state mid-cancel; the cancel outcome decides instead.
+      if (!cancellationRequested.current) {
+        setError("The drawing did not acknowledge this action. Close this window to continue; the action was not retried.");
+      }
     }, 10000);
   };
   useEffect(() => {
@@ -146,6 +151,14 @@ function DialogWindowContent({ hostId }: { hostId: string }) {
         clearTimeout(pending.timer);
         if (message.data.status === "preview" && message.data.preview) pending.resolve(message.data.preview);
         else pending.reject(new Error(message.data.error ?? "Preview unavailable"));
+      } else if (latest && cancellationRequested.current && message.requestId === cancellationRequestId.current && message.requestId !== pendingRequestId.current && sameDialog(message, latest) && message.type === "result") {
+        // The cancel was delivered but the owner failed to settle it and
+        // published an error receipt under the cancel's own id (guided tour
+        // interrupting a pending action): recover like a failed cancel send.
+        // An "accepted" for the cancel itself needs no action.
+        if (message.data.status === "error") {
+          failCancellationRef.current?.(new Error(message.data.error ?? "Cancel failed"), actionPending.current);
+        }
       } else if (latest && cancellationRequested.current && message.requestId !== cancellationRequestId.current && sameDialog(message, latest) && message.type === "result" && message.requestId === pendingRequestId.current) {
         // Receipt for an action interrupted by Cancel: ignored if the cancel
         // lands (window closes), replayed in order if its send fails.
@@ -239,6 +252,7 @@ function DialogWindowContent({ hostId }: { hostId: string }) {
     interruptedSendFailed.current = false;
     setError(prev => prev ?? String(e));
   };
+  failCancellationRef.current = failCancellation;
   const sendAction = (data: Extract<DialogMessage, { type: "action" }>["data"]) => {
     if (!snapshot) return;
     if (snapshot.dialogKind === "pageEnlargement" || snapshot.dialogKind === "pluginTextPrompt" || snapshot.dialogKind === "appHandoff") {

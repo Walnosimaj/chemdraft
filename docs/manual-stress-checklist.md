@@ -1925,11 +1925,12 @@ whole-molecule cleanup with the existing behavior, and check save/reopen and exp
   instead of looking like a cancel. On Windows with no webview EyeDropper, no Eyedropper
   button shows. Close the dialog window itself mid-pick (titlebar/menu), reopen, and pick
   again: no second system picker stacks on the first. On Windows the abandoned pick is
-  aborted with the dialog, so picking again works immediately. On macOS and Linux the
-  abandoned pick stays in flight until the system picker itself answers — the 600 s
-  timeout only ends the wait, it does not release the pick — so the reopened dialog
-  reports a pick is already in progress instead of picking again; on Linux, if closing
-  the portal request fails, that lasts until the app restarts. If a Cancel/Close send
+  aborted with the dialog, so picking again works immediately. On macOS the abandoned
+  pick stays in flight until the sampler itself answers — the 600 s timeout only ends
+  the wait, it does not release the pick — so the reopened dialog reports a pick is
+  already in progress instead of picking again. On Linux the pick is released when the
+  portal answers or at the 600 s timeout (which closes the portal request); only if
+  that close fails does "already in progress" last until the app restarts. If a Cancel/Close send
   itself fails, the error shows in the dialog and Cancel/Eyedropper work again (retry
   closes). With a pick up in one Custom Color
   dialog, start one in another tab's dialog: it reports a pick is already in progress
