@@ -26,6 +26,13 @@ const PageEnlargementForm = lazy(() => import("./PageEnlargementForm").then(modu
 const PluginTextPromptForm = lazy(() => import("./PluginTextPromptForm").then(module => ({ default: module.PluginTextPromptForm })));
 const StructureTemplatePicker = lazy(() => import("./StructureTemplatePicker").then(module => ({ default: module.StructureTemplatePicker })));
 
+// Blank rejections must never overwrite a queued non-blank error: the
+// Custom Color form unlatches its closing state only on a truthy error.
+function errorText(e: unknown): string {
+  const raw = e instanceof Error ? e.message : String(e);
+  return raw.trim() ? raw : "The action failed.";
+}
+
 export function DialogWindow({ hostId }: { hostId: string }) {
   useEffect(() => {
     const onMenu = (event: MouseEvent) => { if (!isEditableTarget(event.target)) event.preventDefault(); };
@@ -221,7 +228,7 @@ function DialogWindowContent({ hostId }: { hostId: string }) {
       }
     };
     messageHandler.current = handleMessage;
-    void subscribeDialogHost(hostId, handleMessage).then(unlisten => { if (stopped) unlisten(); else stop = unlisten; }).catch(e => { if (!stopped) setError(String(e)); });
+    void subscribeDialogHost(hostId, handleMessage).then(unlisten => { if (stopped) unlisten(); else stop = unlisten; }).catch(e => { if (!stopped) setError(prev => prev?.trim() ? prev : errorText(e)); });
     return () => { stopped = true; stop?.(); clearTimeout(actionTimer.current); clearTimeout(previewTimer.current); clearPreview(); };
   }, [hostId]);
   // React committed the form, including first-field focus. Hidden webviews suspend rAF: never wait for it.
@@ -239,12 +246,12 @@ function DialogWindowContent({ hostId }: { hostId: string }) {
       await sendFit(fit);
       if (fitElement && generation === contentGeneration.current && contentHost.current === hostId && fitElement.isConnected) {
         contentObservation.current = observeDialogContent(fitElement, fit, next => {
-          void sendFit(next).catch(e => { if (!cancellationRequested.current) setError(String(e)); });
+          void sendFit(next).catch(e => { if (!cancellationRequested.current) setError(prev => prev?.trim() ? prev : errorText(e)); });
         });
       }
     });
     if (perfProbe) void sending.then(() => perfHook(() => perfSurfaceReady("main", snapshot.sessionId, "dialog-open"))).catch(() => undefined);
-    void sending.catch(e => { if (!cancellationRequested.current) setError(String(e)); });
+    void sending.catch(e => { if (!cancellationRequested.current) setError(prev => prev?.trim() ? prev : errorText(e)); });
   }, [hostId, snapshot]);
   useEffect(() => {
     if (snapshot?.dialogKind !== "arrangementSpacing") return;
@@ -254,7 +261,7 @@ function DialogWindowContent({ hostId }: { hostId: string }) {
       clearTimeout(previewTimer.current);
       previewTimer.current = setTimeout(() => { setPreview(undefined); setError("Preview did not arrive. Move the slider to try again."); }, 10000);
       void sendDialogMessage(hostId, { ...dialogEnvelope(snapshot), requestId, type: "action", data: { action: "preview", percent } })
-        .catch(e => { if (previewRequestId.current === requestId) { clearTimeout(previewTimer.current); setError(String(e)); } });
+        .catch(e => { if (previewRequestId.current === requestId) { clearTimeout(previewTimer.current); setError(prev => prev?.trim() ? prev : errorText(e)); } });
     }, percent === 100 ? 0 : 120);
     return () => { clearTimeout(debounce); clearTimeout(previewTimer.current); };
   }, [hostId, snapshot, percent]);
@@ -313,7 +320,7 @@ function DialogWindowContent({ hostId }: { hostId: string }) {
       setBusy(true);
       setError(undefined);
       void sendDialogMessage(hostId, { ...dialogEnvelope(snapshot), requestId: crypto.randomUUID(), type: "action", data })
-        .catch(e => { actionPending.current = false; setBusy(false); setError(String(e)); });
+        .catch(e => { actionPending.current = false; setBusy(false); setError(prev => prev?.trim() ? prev : errorText(e)); });
       return;
     }
     clearPreview();
@@ -362,7 +369,7 @@ function DialogWindowContent({ hostId }: { hostId: string }) {
       return;
     }
     if ((snapshot.dialogKind === "engineInstall" || snapshot.dialogKind === "toolInstall") && data.action === "cancelInstall") {
-      void sendDialogMessage(hostId, { ...dialogEnvelope(snapshot), requestId: crypto.randomUUID(), type: "action", data }).catch(e => setError(String(e)));
+      void sendDialogMessage(hostId, { ...dialogEnvelope(snapshot), requestId: crypto.randomUUID(), type: "action", data }).catch(e => setError(prev => prev?.trim() ? prev : errorText(e)));
       return;
     }
     if (actionPending.current || cancellationRequested.current) return;
@@ -380,7 +387,7 @@ function DialogWindowContent({ hostId }: { hostId: string }) {
       // No receipt will arrive for this action; if the interrupting cancel
       // also fails, failCancellation must release busy instead of waiting.
       if (cancellationRequested.current) { interruptedSendFailed.current = true; return; }
-      clearTimeout(actionTimer.current); actionPending.current = false; setBusy(false); setError(String(e));
+      clearTimeout(actionTimer.current); actionPending.current = false; setBusy(false); setError(prev => prev?.trim() ? prev : errorText(e));
     });
   };
   if (!snapshot) return <p role="status">{error ?? "Opening dialog…"}</p>;
@@ -407,7 +414,7 @@ function DialogWindowContent({ hostId }: { hostId: string }) {
         // Rust opens the guide in the system browser. It is not a pending action and never reaches the owner.
         setError(undefined);
         void sendDialogMessage(hostId, { ...dialogEnvelope(snapshot), requestId: crypto.randomUUID(), type: "action", data: action })
-          .catch(e => setError(String(e)));
+          .catch(e => setError(prev => prev?.trim() ? prev : errorText(e)));
       }} />
   </Suspense>;
   if (snapshot.dialogKind === "vibeCodeGuide") return <Suspense fallback={<p>Opening guide…</p>}><VibeCodeGuideForm onReady={reportReady} onAction={action => sendAction({ action })} /></Suspense>;
