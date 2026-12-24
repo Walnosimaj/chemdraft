@@ -240,9 +240,11 @@ export async function pickScreenColor(deps: PickerDeps): Promise<PickColorOutcom
     // would leave the form locked with Cancel disabled for good. On
     // timeout or rejection, fire the token-scoped release anyway: the
     // host may have granted the lease before the reply was lost, and the
-    // owner check makes the release a no-op if it never did. A grant that
-    // lands only after the timeout releases itself on settle, so the
-    // lease cannot leak for its full expiry either way.
+    // owner check makes the release a no-op if it never did. However the
+    // acquire settles after a timeout — a grant landing late, or a
+    // rejection after the host granted but the reply was lost — the
+    // release fires again on settle, so the lease cannot leak for its
+    // full expiry either way.
     const acquire = (async (): Promise<void> => { await run("acquire_color_pick_lock", { token }); })();
     let acquireBound: ReturnType<typeof setTimeout> | undefined;
     const acquired = await Promise.race([
@@ -257,9 +259,14 @@ export async function pickScreenColor(deps: PickerDeps): Promise<PickColorOutcom
     clearTimeout(acquireBound);
     if (!acquired.ok) {
       if (acquired.timedOut) {
-        // Timed out: if the grant still lands late, release it then too
-        // (the release below may have been processed before the grant).
-        void acquire.then(release, () => {});
+        // Timed out: release again when the acquire eventually settles,
+        // on either outcome (the release below may have been processed
+        // before the host granted). A late rejection can still mean the
+        // grant landed and only its reply was lost, so it must release
+        // too — the owner check makes it a no-op if never granted, and
+        // release is total, so the late rejection cannot go unhandled
+        // or replace the timeout message returned below.
+        void acquire.then(release, release);
       }
       await releaseBounded();
       return {

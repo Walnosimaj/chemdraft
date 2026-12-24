@@ -321,6 +321,53 @@ describe("windows host pick lock", () => {
     }
   });
 
+  it("a rejection landing after the acquire timeout still releases the granted lease", async () => {
+    // The timeout's immediate release is processed before the host grants;
+    // the host then grants but the reply is lost, so the acquire rejects
+    // late. That rejection must release too (owner-checked, so a no-op if
+    // never granted) or the lease leaks for its full 900 s expiry. The
+    // outcome keeps the timeout message, and nothing goes unhandled.
+    vi.useFakeTimers();
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      class Fake { async open() { return { sRGBHex: "#010203" }; } }
+      let rejectAcquire!: (error: Error) => void;
+      let holder: string | null = null;
+      const calls: [string, string][] = [];
+      const nativeInvoke = vi.fn((command: string, args?: Record<string, unknown>) => {
+        const token = String(args?.token);
+        calls.push([command, token]);
+        if (command === "acquire_color_pick_lock") {
+          return new Promise<void>((_resolve, reject) => { rejectAcquire = reject; });
+        }
+        if (holder === token) holder = null;
+        return Promise.resolve();
+      });
+      const pending = pickScreenColor({ platform: "windows", nativeAvailable: true, nativeInvoke, eyeDropper: Fake });
+      await vi.advanceTimersByTimeAsync(2_000);
+      await expect(pending).resolves.toEqual(
+        { status: "failed", message: "The system color picker could not start in time; try picking again." });
+      // Immediate release fired before any grant: nothing to free yet.
+      expect(calls.map(([command]) => command)).toEqual(["acquire_color_pick_lock", "release_color_pick_lock"]);
+      expect(holder).toBeNull();
+      // Host grants, reply lost: the acquire rejects late.
+      holder = calls[0]![1];
+      rejectAcquire(new Error("ipc reply lost after grant"));
+      await vi.waitFor(() => expect(calls).toHaveLength(3));
+      expect(calls[2]).toEqual(["release_color_pick_lock", calls[0]![1]]);
+      expect(holder).toBeNull();
+      vi.useRealTimers();
+      // Let Node report any rejection still unhandled before checking.
+      await new Promise(resolve => setTimeout(resolve, 0));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+      vi.useRealTimers();
+    }
+  });
+
   it("release waits for open() to settle, not the timeout outcome", async () => {
     vi.useFakeTimers();
     try {

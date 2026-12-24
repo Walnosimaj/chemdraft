@@ -708,14 +708,22 @@ macOS `NSColorSampler`, Linux the desktop portal's `Screenshot.PickColor` (activ
 subscribed before the call), Windows the webview's EyeDropper API — so no platform captures the
 screen and none needs a screen-recording permission. A pick lands directly in the form in its
 current mode with no confirmation step; Esc leaves the form unchanged, and failures show their
-message instead of masquerading as a cancellation (the portal's neutral response-2 wording is
-the documented exception). Two dedicated capabilities, granted only to
+message instead of masquerading as a cancellation. The protocol-level exceptions, where the
+platform itself does not distinguish the two: wlroots/Sway surfaces Esc as portal response 2,
+shown with the neutral "The color pick ended without a color." wording and never as a cancel;
+KDE reports cancelled for any failed KWin reply, so that failure does masquerade as a cancel;
+and on Windows an `AbortError` within 300 ms is treated as a failure (the WebView2 158
+instant-rejection discrimination), so a genuine sub-300 ms Esc shows "could not be opened"
+with the form unchanged. Two dedicated capabilities, granted only to
 `dialog-main-customColor-*` windows, carry this: `color-picker` (macOS and Linux,
 `allow-pick-screen-color`) for the native command, and `color-picker-lock` (Windows,
 `allow-acquire-color-pick-lock` / `allow-release-color-pick-lock`) for the app-wide host lock
 taken around the webview picker, since each dialog is its own webview realm. The host re-checks
 the caller label behind both grants, bounds the lock token, and holds one owner-checked pick
-lease process-wide (900 s expiry) so two dialogs cannot stack system pickers on any platform.
+lease process-wide (900 s expiry), so while the lease is live two dialogs cannot stack system
+pickers on any platform. The bounded exception: after the 900 s lease expires — or, on Linux,
+when supervised portal cleanup reaches its bound — a still-live abandoned picker can be stacked
+on, so a dead holder never disables picking until restart.
 
 ## App handoff
 

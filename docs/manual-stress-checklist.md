@@ -1998,8 +1998,9 @@ a first-class check, not an afterthought to the 1.2 pass above.
   path, not a failure of this check). Choose Eyedropper again and
   press Esc (each platform): the form is unchanged and still open, with focus back on the
   Eyedropper button (on Windows a sub-300 ms Esc may instead show "could not be opened"
-  — the instant-AbortError discrimination — with the form still unchanged). On Linux with no portal running, the failure is shown in the dialog
-  instead of looking like a cancel. Portal backends differ on Esc: GNOME reports a
+  — the instant-AbortError discrimination — with the form still unchanged). On Linux with no
+  portal installed / not activatable, the failure is shown in the dialog instead of looking
+  like a cancel. Portal backends differ on Esc: GNOME reports a
   cancellation; wlroots/Sway (xdg-desktop-portal-wlr) surfaces Esc as portal response 2,
   which shows the neutral "The color pick ended without a color." with the form unchanged
   (indistinguishable from a real failure, so it is never reported as a cancel); KDE
