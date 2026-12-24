@@ -72,7 +72,8 @@ describe("core capability grants", () => {
     const owners = grants.filter(({ capability }) => capability.permissions.some(permission =>
       (typeof permission === "string" ? permission : permission.identifier) === "allow-pick-screen-color"));
     expect(owners.map(({ name }) => name)).toEqual(["color-picker.json"]);
-    // A deny anywhere would break every pick (denies ignore window patterns).
+    // No deny grant may exist for this command (denies ignore window patterns,
+    // so one in a macOS/Linux capability would break every pick).
     const deniers = grants.filter(({ capability }) => capability.permissions.some(permission =>
       (typeof permission === "string" ? permission : permission.identifier) === "deny-pick-screen-color"));
     expect(deniers).toEqual([]);

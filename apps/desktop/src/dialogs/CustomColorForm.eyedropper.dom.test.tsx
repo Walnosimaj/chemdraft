@@ -132,6 +132,22 @@ describe("CustomColorForm eyedropper", () => {
     expect(button("Eyedropper").disabled).toBe(false);
   });
 
+  it("cannot launch a pick after cancel is requested; host error unlatches", async () => {
+    const cancel = vi.fn();
+    const pick = vi.fn(async (): Promise<PickColorOutcome> => ({ status: "picked", hex: "#336699" }));
+    await render({ onCancel: cancel, pickColor: pick });
+    await act(async () => button("Cancel").click());
+    expect(cancel).toHaveBeenCalledTimes(1);
+    expect(button("Eyedropper").disabled).toBe(true);
+    expect(button("Cancel").disabled).toBe(true);
+    await act(async () => button("Eyedropper").click());
+    expect(pick).not.toHaveBeenCalled();
+    // Host could not close and reports an error: form is usable again.
+    await render({ onCancel: cancel, pickColor: pick, error: "Could not close." });
+    expect(button("Eyedropper").disabled).toBe(false);
+    expect(button("Cancel").disabled).toBe(false);
+  });
+
   it("hides the button when no picker exists on the platform", async () => {
     // No injected pickColor: Windows without a web EyeDropper (jsdom has
     // none) and macOS outside Tauri both get no button, form unchanged.

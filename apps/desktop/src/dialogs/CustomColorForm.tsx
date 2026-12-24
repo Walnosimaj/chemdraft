@@ -26,6 +26,9 @@ export function CustomColorForm({ initial, onSubmit, onCancel, onClear, onReady,
   // launched in that window would outlive it (native pickers don't abort).
   const [closing, setClosing] = useState(false);
   const requestCancel = () => { setClosing(true); onCancel(); };
+  // If the host reports an error instead of closing (cancel send failed),
+  // the dialog is staying open: unlatch so Cancel/Eyedropper work again.
+  useEffect(() => { if (error) setClosing(false); }, [error]);
   const pickingRef = useRef(false);
   const pickerButton = useRef<HTMLButtonElement>(null);
   const restorePickerFocus = useRef(false);
