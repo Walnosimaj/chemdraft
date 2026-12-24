@@ -3,8 +3,9 @@
 //! so no platform captures the screen and none needs a screen-recording
 //! permission: macOS `NSColorSampler`, Linux the desktop portal's
 //! `Screenshot.PickColor`. Windows does not call this command — the webview's
-//! EyeDropper API is its system picker — so here it reports Unsupported, a
-//! clear failure rather than a silent cancellation.
+//! EyeDropper API is its system picker, and the capability grant excludes
+//! Windows, so the ACL denies the invoke there; the Unsupported arm below is
+//! only reachable if that grant is ever widened.
 //!
 //! Cancellation (Esc in the system picker) is a normal outcome, distinct from
 //! failure: the frontend leaves the form unchanged on Cancelled and shows the

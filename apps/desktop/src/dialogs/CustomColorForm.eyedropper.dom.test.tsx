@@ -88,8 +88,8 @@ describe("CustomColorForm eyedropper", () => {
 
     button("Eyedropper").focus();
     await act(async () => button("Eyedropper").click());
-    // Mid-pick: everything is locked so the pick cannot land in a changed
-    // form or outlive its dialog.
+    // Mid-pick: form controls are locked so the pick cannot land in a
+    // changed form (window-chrome close is a manual-checklist item).
     expect(element.querySelector("select")!.disabled).toBe(true);
     expect(element.querySelector("input")!.disabled).toBe(true);
     for (const text of ["Clear", "Cancel", "OK"]) expect(button(text).disabled).toBe(true);

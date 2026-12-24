@@ -72,6 +72,10 @@ describe("core capability grants", () => {
     const owners = grants.filter(({ capability }) => capability.permissions.some(permission =>
       (typeof permission === "string" ? permission : permission.identifier) === "allow-pick-screen-color"));
     expect(owners.map(({ name }) => name)).toEqual(["color-picker.json"]);
+    // A deny anywhere would break every pick (denies ignore window patterns).
+    const deniers = grants.filter(({ capability }) => capability.permissions.some(permission =>
+      (typeof permission === "string" ? permission : permission.identifier) === "deny-pick-screen-color"));
+    expect(deniers).toEqual([]);
     const owner = owners[0]!.capability;
     expect(owner.identifier).toBe("color-picker");
     expect(owner.windows).toEqual(["dialog-main-customColor-*"]);

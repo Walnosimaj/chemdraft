@@ -22,6 +22,10 @@ export function CustomColorForm({ initial, onSubmit, onCancel, onClear, onReady,
   const [mode, setMode] = useState<Mode>("Hex");
   const [values, setValues] = useState([initial.color ?? "#111111"]);
   const [picking, setPicking] = useState(false);
+  // Once cancel is requested the host is closing this dialog; a pick
+  // launched in that window would outlive it (native pickers don't abort).
+  const [closing, setClosing] = useState(false);
+  const requestCancel = () => { setClosing(true); onCancel(); };
   const pickingRef = useRef(false);
   const pickerButton = useRef<HTMLButtonElement>(null);
   const restorePickerFocus = useRef(false);
@@ -71,7 +75,7 @@ export function CustomColorForm({ initial, onSubmit, onCancel, onClear, onReady,
     onKeyDown={event => {
       if (composing.current || event.nativeEvent.isComposing || event.keyCode === 229) return;
       const modifier = platform === "macos" ? event.metaKey : event.ctrlKey;
-      if (event.key === "Escape" || modifier && event.key.toLowerCase() === "w") { event.preventDefault(); event.stopPropagation(); onCancel(); }
+      if (event.key === "Escape" || modifier && event.key.toLowerCase() === "w") { event.preventDefault(); event.stopPropagation(); requestCancel(); }
       if (event.key === "F5" || modifier && event.key.toLowerCase() === "r") event.preventDefault();
     }} onSubmit={event => { event.preventDefault(); if (!parsed.ok || busy || picking || submitting.current || composing.current) return; submitting.current = true; onSubmit(parsed.hex); }}>
     <div className="cd-dialog-fit-body"><h2>Custom Color {initial.swatch}, Slot {initial.slot}</h2>
@@ -87,8 +91,8 @@ export function CustomColorForm({ initial, onSubmit, onCancel, onClear, onReady,
         }} /></label>)}</div>
       <div className="custom-color-preview" role="img" aria-label={`Color preview: ${parsed.ok ? parsed.hex : "invalid color"}`}
         style={{ backgroundColor: parsed.ok ? parsed.hex : "transparent" }} />
-      {showPicker && <button ref={pickerButton} type="button" disabled={busy || picking} aria-busy={picking} onClick={() => {
-        if (pickingRef.current) return;
+      {showPicker && <button ref={pickerButton} type="button" disabled={busy || picking || closing} aria-busy={picking} onClick={() => {
+        if (pickingRef.current || closing) return;
         pickingRef.current = true; setPicking(true); setPickError(null); setPickNotice("Picking a color…");
         const modeAtPick = mode;
         const abort = new AbortController();
@@ -122,7 +126,7 @@ export function CustomColorForm({ initial, onSubmit, onCancel, onClear, onReady,
       <p id="custom-color-error" role="status">{error ?? (!parsed.ok ? parsed.message : "")}</p>
     </div><div className="cd-page-size-buttons cd-dialog-fit-footer">
       {initial.color !== null && <button type="button" disabled={busy || picking} onClick={() => { if (submitting.current) return; submitting.current = true; onClear(); }}>Clear</button>}
-      <button type="button" disabled={picking} onClick={onCancel}>Cancel</button><button type="submit" disabled={!parsed.ok || busy || picking}>OK</button>
+      <button type="button" disabled={picking || closing} onClick={requestCancel}>Cancel</button><button type="submit" disabled={!parsed.ok || busy || picking}>OK</button>
     </div>
   </form>;
 }

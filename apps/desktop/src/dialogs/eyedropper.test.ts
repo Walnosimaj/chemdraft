@@ -113,7 +113,7 @@ describe("eyedropper", () => {
     }
     const abort = new AbortController();
     const pending = pickScreenColor({ platform: "windows", eyeDropper: Fake, signal: abort.signal });
-    // Forwarded combined with the internal timeout signal.
+    // Forwarded through the internal abort controller.
     expect(seen).toBeDefined();
     expect(seen!.aborted).toBe(false);
     abort.abort();
@@ -133,6 +133,7 @@ describe("eyedropper", () => {
     await expect(first).resolves.toEqual(
       { status: "failed", message: "The system color picker closed without an answer." });
     // Flag releases once the timed-out pick settles; a later pick works.
+    // (The never-settling latch case is covered below.)
     class Fake { async open() { return { sRGBHex: "#010203" }; } }
     await expect(pickWithWebEyeDropper(Fake)).resolves.toEqual({ status: "picked", hex: "#010203" });
     // A pick already up in another dialog surfaces as the same message.
@@ -141,6 +142,23 @@ describe("eyedropper", () => {
     }
     await expect(pickWithWebEyeDropper(Busy)).resolves.toEqual(
       { status: "failed", message: "A system color pick is already in progress." });
+  });
+
+  it("web picker: timeout outcome resolves while open() never settles; flag stays latched", async () => {
+    let settle!: (result: { sRGBHex: string }) => void;
+    class NeverSettles {
+      open() { return new Promise<{ sRGBHex: string }>(resolve => { settle = resolve; }); }
+    }
+    await expect(pickWithWebEyeDropper(NeverSettles, undefined, 20)).resolves.toEqual(
+      { status: "failed", message: "The system color picker closed without an answer." });
+    // Still latched: the abandoned picker may still be up.
+    class Fake { async open() { return { sRGBHex: "#010203" }; } }
+    await expect(pickWithWebEyeDropper(Fake)).resolves.toEqual(
+      { status: "failed", message: "A system color pick is already in progress." });
+    settle({ sRGBHex: "#aabbcc" });
+    await vi.waitFor(async () => {
+      await expect(pickWithWebEyeDropper(Fake)).resolves.toEqual({ status: "picked", hex: "#010203" });
+    });
   });
 
   it("availability follows the platform picker", () => {
