@@ -332,7 +332,7 @@ function DialogWindowContent({ hostId }: { hostId: string }) {
         startAcceptanceDeadline();
       }
       setError(undefined);
-      if (interrupted) startCancelDeadline(interrupted);
+      startCancelDeadline(interrupted);
       void sendDialogMessage(hostId, { ...dialogEnvelope(snapshot), requestId, type: "action", data }).catch(e => {
         if (!interrupted && pendingRequestId.current !== requestId) return;
         failCancellation(e, interrupted, requestId);

@@ -1916,8 +1916,9 @@ whole-molecule cleanup with the existing behavior, and check save/reopen and exp
   Reopen it and check that the text, style runs and colors survive.
 - Open a Custom Color slot and choose Eyedropper: the system picker appears (macOS sampler,
   Windows webview picker, Linux desktop portal), with no screen-recording permission prompt.
-  Pick a known color outside ChemDraft (e.g. a solid swatch of known hex) and compare the exact value: it lands straight in the form in the current Hex/RGB/CMYK
-  mode, with no confirmation step; OK then commits the picked color and Cancel discards it.
+  Pick a known color outside ChemDraft (e.g. a solid swatch of known hex) and compare the exact value in Hex/RGB mode (CMYK is approximate, one decimal): it lands
+  straight in the form in the current mode, with no confirmation step; OK then commits
+  the picked color and Cancel discards it.
   While the picker is up the whole form is locked ("Picking…", mode select, inputs,
   Clear/Cancel/OK disabled) and Cmd/Ctrl+W does not close the dialog. Choose Eyedropper again and
   press Esc (each platform): the form is unchanged and still open, with focus back on the

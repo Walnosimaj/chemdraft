@@ -69,8 +69,14 @@ describe("eyedropper", () => {
   });
 
   it("windows: an explicit null EyeDropper is a failure, not a re-detect", async () => {
-    const outcome = await pickScreenColor({ platform: "windows", eyeDropper: null, nativeAvailable: true });
-    expect(outcome.status).toBe("failed");
+    class Fake { async open() { return { sRGBHex: "#010203" }; } }
+    vi.stubGlobal("EyeDropper", Fake);
+    try {
+      const outcome = await pickScreenColor({ platform: "windows", eyeDropper: null, nativeAvailable: true });
+      expect(outcome).toEqual({ status: "failed", message: "This system has no color picker ChemDraft can use." });
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it("detects the dialog platform, Linux included", () => {
@@ -97,7 +103,10 @@ describe("eyedropper", () => {
   });
 
   it("native unavailable (web build) is a failure; malformed web results too", async () => {
-    expect((await pickScreenColor({ platform: "linux", nativeAvailable: false })).status).toBe("failed");
+    const nativeInvoke = vi.fn(async () => ({ status: "cancelled" }));
+    expect(await pickScreenColor({ platform: "linux", nativeAvailable: false, nativeInvoke }))
+      .toEqual({ status: "failed", message: "The system color picker is only available in the desktop app." });
+    expect(nativeInvoke).not.toHaveBeenCalled();
     class Empty { async open() { return {} as { sRGBHex: string }; } }
     expect((await pickWithWebEyeDropper(Empty)).status).toBe("failed");
     expect((await pickWithNativePicker(async () => ({ status: "picked", hex: 42 }))).status).toBe("failed");
