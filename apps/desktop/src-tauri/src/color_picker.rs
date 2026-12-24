@@ -76,12 +76,22 @@ impl Drop for PickInFlight {
 #[tauri::command]
 pub(crate) async fn pick_screen_color(
     app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
 ) -> Result<PickColorResponse, PickColorError> {
+    // Defense in depth behind the capability grant: only a Custom Color
+    // dialog window (host-generated label, numeric slot) may pick.
+    let label = window.label();
+    let slot = label.strip_prefix("dialog-main-customColor-");
+    if !matches!(slot, Some(slot) if !slot.is_empty() && slot.bytes().all(|byte| byte.is_ascii_digit())) {
+        return Err(failed(
+            "The system color picker is only available from the Custom Color dialog.",
+        ));
+    }
     // Only the macOS implementation needs the handle (main-thread dispatch).
     #[cfg(not(target_os = "macos"))]
     let _ = &app;
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    let _in_flight = match PickInFlight::acquire() {
+    let in_flight = match PickInFlight::acquire() {
         Some(guard) => guard,
         None => {
             return Err(failed(
@@ -91,11 +101,11 @@ pub(crate) async fn pick_screen_color(
     };
     #[cfg(target_os = "macos")]
     {
-        pick_macos(app).await
+        pick_macos(app, in_flight).await
     }
     #[cfg(target_os = "linux")]
     {
-        pick_linux().await
+        pick_linux(in_flight).await
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
@@ -113,7 +123,7 @@ pub(crate) async fn pick_screen_color(
 /// sRGB before reading components, since the sampler may return a
 /// display-native color space.
 #[cfg(target_os = "macos")]
-async fn pick_macos(app: AppHandle) -> Result<PickColorResponse, PickColorError> {
+async fn pick_macos(app: AppHandle, in_flight: PickInFlight) -> Result<PickColorResponse, PickColorError> {
     use objc2::MainThreadMarker;
     use objc2_app_kit::{NSColor, NSColorSampler, NSColorSpace};
     use std::sync::{mpsc, Mutex};
@@ -132,7 +142,11 @@ async fn pick_macos(app: AppHandle) -> Result<PickColorResponse, PickColorError>
             }
             return;
         }
+        // The handler owns the single-flight guard: if the wait below times
+        // out while the sampler is still up, the guard stays held until the
+        // sampler actually answers, so a retry cannot stack a second one.
         let handler = block2::RcBlock::new(move |color: *mut NSColor| {
+            let _in_flight = &in_flight;
             let outcome = match unsafe { color.as_ref() } {
                 // Esc: AppKit calls the handler with nil.
                 None => Ok(PickColorResponse::Cancelled),
@@ -178,7 +192,7 @@ async fn pick_macos(app: AppHandle) -> Result<PickColorResponse, PickColorError>
 /// subscribed before the call, using the documented request-path convention,
 /// so a fast answer cannot race past us.
 #[cfg(target_os = "linux")]
-async fn pick_linux() -> Result<PickColorResponse, PickColorError> {
+async fn pick_linux(in_flight: PickInFlight) -> Result<PickColorResponse, PickColorError> {
     use futures_lite::StreamExt;
     use std::collections::HashMap;
     use std::time::Duration;
@@ -250,7 +264,9 @@ async fn pick_linux() -> Result<PickColorResponse, PickColorError> {
             )))
         }
         Err(_) => {
-            close_portal_request(&connection, &request_path).await;
+            if !close_portal_request(&connection, &request_path).await {
+                std::mem::forget(in_flight);
+            }
             return Err(failed("The desktop portal did not answer."));
         }
     };
@@ -258,7 +274,10 @@ async fn pick_linux() -> Result<PickColorResponse, PickColorError> {
     // object than the one subscribed above; waiting would hang the dialog.
     if handle.as_str() != request_path {
         // Close the orphaned interaction instead of leaving its picker up.
-        close_portal_request(&connection, handle.as_str()).await;
+        // If Close fails the picker may still be live: latch the guard.
+        if !close_portal_request(&connection, handle.as_str()).await {
+            std::mem::forget(in_flight);
+        }
         return Err(failed(
             "The desktop portal answered on an unexpected request path.",
         ));
@@ -274,7 +293,9 @@ async fn pick_linux() -> Result<PickColorResponse, PickColorError> {
             ))
         }
         Err(_) => {
-            close_portal_request(&connection, &request_path).await;
+            if !close_portal_request(&connection, &request_path).await {
+                std::mem::forget(in_flight);
+            }
             return Err(failed("The system color picker closed without an answer."));
         }
     };
@@ -288,7 +309,7 @@ async fn pick_linux() -> Result<PickColorResponse, PickColorError> {
 /// Best-effort `Request.Close` so an abandoned pick does not leave the
 /// portal's picker UI up or conflict with the next pick.
 #[cfg(target_os = "linux")]
-async fn close_portal_request(connection: &zbus::Connection, path: &str) {
+async fn close_portal_request(connection: &zbus::Connection, path: &str) -> bool {
     use std::time::Duration;
     let close = async {
         let request = zbus::Proxy::new(
@@ -301,7 +322,7 @@ async fn close_portal_request(connection: &zbus::Connection, path: &str) {
         .ok()?;
         request.call::<_, _, ()>("Close", &()).await.ok()
     };
-    let _ = tokio::time::timeout(Duration::from_secs(2), close).await;
+    matches!(tokio::time::timeout(Duration::from_secs(2), close).await, Ok(Some(())))
 }
 
 /// Portal Response codes: 0 = picked, 1 = user cancelled, anything else is
@@ -398,7 +419,7 @@ mod tests {
         let color = Structure::from((0.2, 0.4, 0.6));
         results.insert(
             "color".to_string(),
-            OwnedValue::from(Value::Structure(color)),
+            OwnedValue::try_from(Value::Structure(color)).unwrap(),
         );
         assert_eq!(
             portal_outcome(0, &results).unwrap(),
@@ -418,7 +439,7 @@ mod tests {
         let nan_color = Structure::from((f64::NAN, 0.4, 0.6));
         nan_results.insert(
             "color".to_string(),
-            OwnedValue::from(Value::Structure(nan_color)),
+            OwnedValue::try_from(Value::Structure(nan_color)).unwrap(),
         );
         assert!(portal_outcome(0, &nan_results).is_err());
     }

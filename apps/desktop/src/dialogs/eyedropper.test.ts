@@ -113,9 +113,25 @@ describe("eyedropper", () => {
     }
     const abort = new AbortController();
     const pending = pickScreenColor({ platform: "windows", eyeDropper: Fake, signal: abort.signal });
-    expect(seen).toBe(abort.signal);
+    // Forwarded combined with the internal timeout signal.
+    expect(seen).toBeDefined();
+    expect(seen!.aborted).toBe(false);
     abort.abort();
     await expect(pending).resolves.toEqual({ status: "cancelled" });
+  });
+
+  it("web picker: single-flight and timeout match the native paths", async () => {
+    class Hanging {
+      open(options?: { signal?: AbortSignal }) {
+        return new Promise<{ sRGBHex: string }>((_resolve, reject) =>
+          options?.signal?.addEventListener("abort", () => reject(new DOMException("abort", "AbortError"))));
+      }
+    }
+    const first = pickWithWebEyeDropper(Hanging, undefined, 20);
+    await expect(pickWithWebEyeDropper(Hanging)).resolves.toEqual(
+      { status: "failed", message: "A system color pick is already in progress." });
+    await expect(first).resolves.toEqual(
+      { status: "failed", message: "The system color picker closed without an answer." });
   });
 
   it("availability follows the platform picker", () => {

@@ -82,7 +82,10 @@ describe("core capability grants", () => {
     expect(owner.permissions).toEqual(["allow-pick-screen-color"]);
     const rust = readFileSync(new URL("../src-tauri/src/lib.rs", import.meta.url), "utf8");
     const handlerStart = rust.indexOf("generate_handler![");
-    const handlers = rust.slice(handlerStart, rust.indexOf("\n        ])", handlerStart));
+    const handlerEnd = rust.indexOf("\n        ])", handlerStart);
+    expect(handlerStart).toBeGreaterThanOrEqual(0);
+    expect(handlerEnd).toBeGreaterThan(handlerStart);
+    const handlers = rust.slice(handlerStart, handlerEnd);
     expect(handlers).toContain("color_picker::pick_screen_color,");
     const build = readFileSync(new URL("../src-tauri/build.rs", import.meta.url), "utf8");
     expect(build).toContain('"pick_screen_color",');

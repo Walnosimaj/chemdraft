@@ -115,8 +115,8 @@ export function CustomColorForm({ initial, onSubmit, onCancel, onClear, onReady,
             restorePickerFocus.current = true;
           });
       }}>{picking ? "Picking…" : "Eyedropper"}</button>}
-      {/* Always mounted so live-region announcements register. */}
-      <p role="status">{pickNotice ?? ""}</p>
+      {/* Always mounted (where a picker exists) so live-region announcements register. */}
+      {showPicker && <p role="status">{pickNotice ?? ""}</p>}
       {pickError !== null && <p role="alert">{pickError}</p>}
       {mode === "CMYK" && <p>{CMYK_APPROXIMATION_NOTE}</p>}
       <p id="custom-color-error" role="status">{error ?? (!parsed.ok ? parsed.message : "")}</p>

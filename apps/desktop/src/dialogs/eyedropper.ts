@@ -52,20 +52,39 @@ function failureMessage(error: unknown): string {
   return "The system color picker could not be opened.";
 }
 
+/** One web pick at a time, process-wide, mirroring the native guard. */
+let webPickInFlight = false;
+
 /** Windows path: the web EyeDropper. Esc rejects with AbortError. */
 export async function pickWithWebEyeDropper(
   ctor: EyeDropperConstructor | null = detectEyeDropper(),
   signal?: AbortSignal,
+  timeoutMs = 600_000,
 ): Promise<PickColorOutcome> {
   if (!ctor) {
     return { status: "failed", message: "This system has no color picker ChemDraft can use." };
   }
+  if (webPickInFlight) {
+    return { status: "failed", message: "A system color pick is already in progress." };
+  }
+  webPickInFlight = true;
+  // Same hang guard as the native paths: a picker that never settles must
+  // not lock the form for good. Aborting dismisses the EyeDropper UI.
+  const timeout = new AbortController();
+  const timer = setTimeout(() => timeout.abort(), timeoutMs);
+  const combined = signal ? AbortSignal.any([signal, timeout.signal]) : timeout.signal;
   try {
-    const result = await new ctor().open(signal ? { signal } : undefined);
+    const result = await new ctor().open({ signal: combined });
     return pickedOutcome(result?.sRGBHex);
   } catch (error) {
+    if (timeout.signal.aborted && !signal?.aborted) {
+      return { status: "failed", message: "The system color picker closed without an answer." };
+    }
     if (error instanceof DOMException && error.name === "AbortError") return { status: "cancelled" };
     return { status: "failed", message: failureMessage(error) };
+  } finally {
+    clearTimeout(timer);
+    webPickInFlight = false;
   }
 }
 
