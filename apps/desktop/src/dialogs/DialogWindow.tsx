@@ -68,6 +68,7 @@ function DialogWindowContent({ hostId }: { hostId: string }) {
   const cancellationRequestId = useRef<string | undefined>(undefined);
   const interruptedSendFailed = useRef(false);
   const deadlineFiredDuringCancel = useRef(false);
+  const cancelTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const messageHandler = useRef<((message: DialogMessage) => void) | undefined>(undefined);
   const failCancellationRef = useRef<((e: unknown, interrupted: boolean) => void) | undefined>(undefined);
   const readySession = useRef<string | undefined>(undefined);
@@ -169,7 +170,7 @@ function DialogWindowContent({ hostId }: { hostId: string }) {
         // failed cancel send.
         // An "accepted" for the cancel itself needs no action.
         if (message.data.status === "error") {
-          failCancellationRef.current?.(new Error(message.data.error ?? "Cancel failed"), actionPending.current);
+          failCancellationRef.current?.(new Error(message.data.error ?? "Cancel failed"), pendingRequestId.current !== undefined);
         }
       } else if (latest && cancellationRequested.current && message.requestId !== cancellationRequestId.current && sameDialog(message, latest) && message.type === "result" && message.requestId === pendingRequestId.current) {
         // Receipt for an action interrupted by Cancel: ignored if the cancel
@@ -207,7 +208,8 @@ function DialogWindowContent({ hostId }: { hostId: string }) {
         }
         if (latest.dialogKind === "guidedTour" && message.data.status === "error") cancellationRequested.current = false;
         setNotice(message.data.notice);
-        setError(message.data.error);
+        setError(message.data.error?.trim() ? message.data.error
+          : message.data.status === "error" ? "The action failed." : message.data.error);
       }
     };
     messageHandler.current = handleMessage;
@@ -253,6 +255,7 @@ function DialogWindowContent({ hostId }: { hostId: string }) {
   // replayed receipt already set its own error (an "accepted" replay clears
   // the error, which would also strand CustomColorForm's closing latch).
   const failCancellation = (e: unknown, interrupted: boolean) => {
+    clearTimeout(cancelTimer.current);
     cancellationRequested.current = false;
     cancellationRequestId.current = undefined;
     const receipts = interruptedReceipts.current;
@@ -270,10 +273,24 @@ function DialogWindowContent({ hostId }: { hostId: string }) {
       // deadline rather than leaving it pending with no feedback.
       if (actionPending.current) startAcceptanceDeadline();
     }
-    const message = String(e).trim() ? String(e) : "Cancel failed";
-    setError(prev => prev?.trim() ? prev : message);
+    // A replayed receipt may have started a fresh cancellation (clean-export
+    // auto-close); its outcome decides the error, not this stale failure.
+    if (!cancellationRequested.current) {
+      const message = String(e).trim() ? String(e) : "Cancel failed";
+      setError(prev => prev?.trim() ? prev : message);
+    }
   };
   failCancellationRef.current = failCancellation;
+  // An interrupting cancel gets its own acknowledgement deadline: without
+  // one, a cancel that is never settled latches the dialog forever.
+  const startCancelDeadline = (interrupted: boolean) => {
+    clearTimeout(cancelTimer.current);
+    cancelTimer.current = setTimeout(() => {
+      if (cancellationRequested.current) {
+        failCancellation(new Error("The drawing did not acknowledge this action. Close this window to continue; the action was not retried."), interrupted);
+      }
+    }, 30000);
+  };
   const sendAction = (data: Extract<DialogMessage, { type: "action" }>["data"]) => {
     if (!snapshot) return;
     if (snapshot.dialogKind === "pageEnlargement" || snapshot.dialogKind === "pluginTextPrompt" || snapshot.dialogKind === "appHandoff") {
@@ -302,6 +319,7 @@ function DialogWindowContent({ hostId }: { hostId: string }) {
         startAcceptanceDeadline();
       }
       setError(undefined);
+      if (interrupted) startCancelDeadline(interrupted);
       void sendDialogMessage(hostId, { ...dialogEnvelope(snapshot), requestId, type: "action", data }).catch(e => {
         if (!interrupted && pendingRequestId.current !== requestId) return;
         failCancellation(e, interrupted);
@@ -325,6 +343,7 @@ function DialogWindowContent({ hostId }: { hostId: string }) {
       setError(undefined);
       const requestId = crypto.randomUUID();
       cancellationRequestId.current = requestId;
+      if (interrupted) startCancelDeadline(interrupted);
       void sendDialogMessage(hostId, { ...dialogEnvelope(snapshot), requestId, type: "action", data })
         .catch(e => failCancellation(e, interrupted));
       return;

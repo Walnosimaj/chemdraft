@@ -612,7 +612,8 @@ it("blank error receipt replay does not suppress the cancel failure", async () =
   await act(async () => button("Cancel").click());
   await act(async () => host.receive!({ ...snapshot, type: "result", requestId: apply.requestId, data: { status: "error", error: "" } }));
   await act(async () => rejectCancel(new Error("Cancel send failed")));
-  expect(container.textContent).toContain("Cancel send failed");
+  // Blank receipt error becomes a visible generic failure, not a blank latch.
+  expect(container.textContent).toContain("The action failed.");
   expect(button("Apply").disabled).toBe(false);
 });
 
@@ -657,4 +658,42 @@ it("replays queued receipts in order; accepted replay gets no spurious deadline"
   await act(async () => { vi.advanceTimersByTime(11000); });
   expect(container.textContent).not.toContain("did not acknowledge");
   expect(container.textContent).toContain("Cancel send failed");
+});
+
+it("replays a two-receipt queue in arrival order", async () => {
+  const button = (text: string) => [...container.querySelectorAll<HTMLButtonElement>("button")].find(b => b.textContent === text)!;
+  await act(async () => button("Apply").click());
+  const apply = host.send.mock.calls.at(-1)![1] as DialogMessage;
+  let rejectCancel!: (e: Error) => void;
+  host.send.mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectCancel = reject; }));
+  await act(async () => button("Cancel").click());
+  await act(async () => host.receive!({ ...snapshot, type: "result", requestId: apply.requestId, data: { status: "accepted" } }));
+  await act(async () => host.receive!({ ...snapshot, type: "result", requestId: apply.requestId, data: { status: "error", error: "Apply failed" } }));
+  await act(async () => rejectCancel(new Error("Cancel send failed")));
+  // In-order replay: accepted clears, then error lands and wins over cancel failure.
+  expect(container.textContent).toContain("Apply failed");
+  expect(button("Apply").disabled).toBe(false);
+});
+
+it("interrupting cancel that is never acknowledged recovers at its deadline", async () => {
+  const button = (text: string) => [...container.querySelectorAll<HTMLButtonElement>("button")].find(b => b.textContent === text)!;
+  await act(async () => button("Apply").click());
+  host.send.mockImplementationOnce(() => new Promise(() => {}));
+  await act(async () => button("Cancel").click());
+  await act(async () => { vi.advanceTimersByTime(31000); });
+  expect(container.textContent).toContain("did not acknowledge");
+  const cancels = () => host.send.mock.calls.filter(([, m]) => m.type === "action" && m.data.action === "cancel");
+  await act(async () => button("Cancel").click());
+  expect(cancels()).toHaveLength(2);
+});
+
+it("owner error receipt under a plain cancel id recovers the dialog", async () => {
+  const button = (text: string) => [...container.querySelectorAll<HTMLButtonElement>("button")].find(b => b.textContent === text)!;
+  await act(async () => button("Cancel").click());
+  const cancel = host.send.mock.calls.at(-1)![1] as DialogMessage;
+  await act(async () => host.receive!({ ...snapshot, type: "result", requestId: cancel.requestId, data: { status: "error", error: "Could not close" } }));
+  expect(container.textContent).toContain("Could not close");
+  await act(async () => button("Cancel").click());
+  const cancels = host.send.mock.calls.filter(([, m]) => m.type === "action" && m.data.action === "cancel");
+  expect(cancels).toHaveLength(2);
 });

@@ -1930,8 +1930,8 @@ whole-molecule cleanup with the existing behavior, and check save/reopen and exp
   the wait, it does not release the pick — so the reopened dialog reports a pick is
   already in progress instead of picking again. On Linux the pick is released when the
   portal answers or at the 600 s timeout (which closes the portal request); if closing
-  the portal request fails on any path (timeout, call failure, unexpected handle),
-  "already in progress" lasts until the app restarts. If a Cancel/Close send
+  the portal request fails (600 s response timeout, 30 s call timeout, or unexpected
+  handle), "already in progress" lasts until the app restarts. If a Cancel/Close send
   itself fails, the error shows in the dialog and Cancel/Eyedropper work again (retry
   closes). With a pick up in one Custom Color
   dialog, start one in another tab's dialog: it reports a pick is already in progress
