@@ -178,7 +178,7 @@ pub(crate) fn acquire_color_pick_lock(
             "The system color picker is only available from the Custom Color dialog.",
         ));
     }
-    if token.is_empty() || token.len() > 128 {
+    if !is_valid_pick_token(&token) {
         return Err(failed("The system color picker could not start."));
     }
     // The guard is deliberately leaked into the lease: release is the
@@ -190,6 +190,13 @@ pub(crate) fn acquire_color_pick_lock(
         }
         None => Err(failed("A system color pick is already in progress.")),
     }
+}
+
+/// The frontend's per-pick token (a UUID today): non-empty and bounded, so
+/// a caller cannot stuff an unbounded string into the lease owner. Length
+/// is bytes, matching `String::len`.
+fn is_valid_pick_token(token: &str) -> bool {
+    !token.is_empty() && token.len() <= 128
 }
 
 #[tauri::command]
@@ -296,8 +303,9 @@ async fn pick_macos(
 /// Linux: `org.freedesktop.portal.Screenshot.PickColor`. The portal presents
 /// its own picker (no screen-recording permission for the app) and answers on
 /// the Request object's Response signal: 0 = picked (`color` is an sRGB
-/// `(ddd)`), 1 = user cancelled, 2 = ended some other way. The signal is
-/// subscribed before the call, using the documented request-path convention,
+/// `(ddd)`), 1 = user cancelled, 2 = ended some other way. The portal is
+/// activated first (see `activate_portal`), then the signal is subscribed
+/// before the PickColor call, using the documented request-path convention,
 /// so a fast answer cannot race past us.
 #[cfg(target_os = "linux")]
 async fn pick_linux(in_flight: PickInFlight) -> Result<PickColorResponse, PickColorError> {
@@ -335,17 +343,20 @@ async fn pick_linux(in_flight: PickInFlight) -> Result<PickColorResponse, PickCo
     // Every portal round-trip is bounded: zbus has no default reply timeout,
     // and an unbounded wait here locks the dialog with Cancel disabled.
     let setup = async {
-        let responses = subscribe_portal_response(&connection, &request_path)
-            .await
-            .ok_or_else(|| zbus::Error::Failure("portal subscription failed".to_string()))?;
+        // Activate before subscribing: the subscription alone never starts
+        // the portal (see `activate_portal`), but it must still land before
+        // the PickColor call below so a fast answer cannot race past us.
+        activate_portal(&connection).await?;
+        let responses = subscribe_portal_response(&connection, &request_path).await?;
         let portal = Proxy::new(
             &connection,
             "org.freedesktop.portal.Desktop",
             "/org/freedesktop/portal/desktop",
             "org.freedesktop.portal.Screenshot",
         )
-        .await?;
-        Ok::<_, zbus::Error>((responses, portal))
+        .await
+        .map_err(|error| error.to_string())?;
+        Ok::<_, String>((responses, portal))
     };
     let (responses, portal) = tokio::time::timeout(Duration::from_secs(10), setup)
         .await
@@ -387,8 +398,8 @@ async fn pick_linux(in_flight: PickInFlight) -> Result<PickColorResponse, PickCo
         responses
     } else {
         match subscribe_portal_response(&connection, handle.as_str()).await {
-            Some(stream) => stream,
-            None => {
+            Ok(stream) => stream,
+            Err(error) => {
                 supervise_portal_cleanup(
                     connection,
                     handle.as_str().to_string(),
@@ -396,9 +407,9 @@ async fn pick_linux(in_flight: PickInFlight) -> Result<PickColorResponse, PickCo
                     in_flight,
                     false,
                 );
-                return Err(failed(
-                    "The desktop portal answered on an unexpected request path.",
-                ));
+                return Err(failed(format!(
+                    "The desktop portal answered on an unexpected request path and could not be followed: {error}"
+                )));
             }
         }
     };
@@ -429,13 +440,41 @@ async fn pick_linux(in_flight: PickInFlight) -> Result<PickColorResponse, PickCo
     portal_outcome(response, &results)
 }
 
+/// Start the portal frontend if it is not running yet. Subscribing to the
+/// Response signal is an AddMatch on the bus daemon, not a call addressed
+/// to the portal, so it never triggers D-Bus activation: in a minimal
+/// wlroots session where xdg-desktop-portal is activatable but not yet
+/// running, the match rule's sender name has no owner and subscribing
+/// fails with NameHasNoOwner even though a PickColor call would have
+/// activated the portal and worked. `StartServiceByName` on
+/// `org.freedesktop.DBus` is the explicit activation request; it answers
+/// once the name is owned (started, or already running), and fails
+/// diagnosably (e.g. ServiceUnknown) when no portal is installed at all.
+/// Bounded by the caller's setup timeout, like every portal round-trip.
+#[cfg(target_os = "linux")]
+async fn activate_portal(connection: &zbus::Connection) -> Result<(), String> {
+    let bus = zbus::fdo::DBusProxy::new(connection)
+        .await
+        .map_err(|error| error.to_string())?;
+    let name = zbus::names::WellKnownName::try_from("org.freedesktop.portal.Desktop")
+        .map_err(|error| error.to_string())?;
+    // Flags 0: no special activation behavior. The reply (1 = started,
+    // 2 = already running) needs no distinction here.
+    bus.start_service_by_name(name, 0)
+        .await
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
 /// Subscribe to a Request object's Response signal, bounded like every
-/// other portal round-trip.
+/// other portal round-trip. The error is carried, not swallowed: a
+/// NameHasNoOwner here (portal died between activation and subscribe) or
+/// a timeout is exactly what the dialog's failure message should name.
 #[cfg(target_os = "linux")]
 async fn subscribe_portal_response(
     connection: &zbus::Connection,
     path: &str,
-) -> Option<zbus::proxy::SignalStream<'static>> {
+) -> Result<zbus::proxy::SignalStream<'static>, String> {
     use std::time::Duration;
     let subscribe = async {
         // Owned proxy: the stream must outlive this call (the cleanup
@@ -447,16 +486,19 @@ async fn subscribe_portal_response(
             "org.freedesktop.portal.Request",
         )
         .await
-        .ok()?;
-        request.receive_signal("Response").await.ok()
+        .map_err(|error| error.to_string())?;
+        request
+            .receive_signal("Response")
+            .await
+            .map_err(|error| error.to_string())
     };
     tokio::time::timeout(Duration::from_secs(10), subscribe)
         .await
-        .ok()
-        .flatten()
+        .map_err(|_| "timed out subscribing to the portal's answer".to_string())?
 }
 
 #[cfg(target_os = "linux")]
+#[derive(Debug, Eq, PartialEq)]
 enum PortalClose {
     /// Close accepted: the interaction is ending.
     Closed,
@@ -486,35 +528,44 @@ async fn close_portal_request(connection: &zbus::Connection, path: &str) -> Port
     };
     match tokio::time::timeout(Duration::from_secs(2), close).await {
         Ok(Ok(())) => PortalClose::Closed,
-        Ok(Err(error)) => {
-            // A request that no longer exists has already ended; only
-            // other errors leave the interaction possibly live. Match the
-            // structured error name, not substrings: a bare UnknownMethod /
-            // UnknownInterface can also mean a live, nonconforming Request
-            // object without Close, which must stay supervised, and detail
-            // text mentioning a missing object proves nothing. GDBus
-            // reports a missing object as UnknownMethod with the
-            // "Object does not exist at path" detail; a dead destination
-            // (portal exited) is NameHasNoOwner / ServiceUnknown.
-            let gone = match &error {
-                zbus::Error::MethodError(name, detail, _) => match name.as_str() {
-                    "org.freedesktop.DBus.Error.UnknownObject"
-                    | "org.freedesktop.DBus.Error.NameHasNoOwner"
-                    | "org.freedesktop.DBus.Error.ServiceUnknown" => true,
-                    "org.freedesktop.DBus.Error.UnknownMethod" => detail
-                        .as_deref()
-                        .is_some_and(|text| text.contains("Object does not exist at path")),
-                    _ => false,
-                },
-                _ => false,
-            };
-            if gone {
-                PortalClose::Gone
-            } else {
-                PortalClose::Failed
+        Ok(Err(error)) => match &error {
+            zbus::Error::MethodError(name, detail, _) => {
+                classify_portal_close_error(Some(name.as_str()), detail.as_deref())
             }
-        }
+            _ => classify_portal_close_error(None, None),
+        },
         Err(_) => PortalClose::Failed,
+    }
+}
+
+/// Classify a failed `Request.Close` by its structured D-Bus error name
+/// and detail. A request that no longer exists has already ended; only
+/// other errors leave the interaction possibly live. Match the error
+/// name, not substrings: a bare UnknownMethod / UnknownInterface can also
+/// mean a live, nonconforming Request object without Close, which must
+/// stay supervised, and detail text mentioning a missing object proves
+/// nothing on its own. GDBus reports a missing object as UnknownMethod
+/// with the "Object does not exist at path" detail; a dead destination
+/// (portal exited) is NameHasNoOwner / ServiceUnknown. `None` is a
+/// non-method error (transport, timeout upstream), which proves nothing
+/// about the request, so it stays supervised.
+#[cfg(target_os = "linux")]
+fn classify_portal_close_error(name: Option<&str>, detail: Option<&str>) -> PortalClose {
+    let gone = match name {
+        Some(
+            "org.freedesktop.DBus.Error.UnknownObject"
+            | "org.freedesktop.DBus.Error.NameHasNoOwner"
+            | "org.freedesktop.DBus.Error.ServiceUnknown",
+        ) => true,
+        Some("org.freedesktop.DBus.Error.UnknownMethod") => {
+            detail.is_some_and(|text| text.contains("Object does not exist at path"))
+        }
+        _ => false,
+    };
+    if gone {
+        PortalClose::Gone
+    } else {
+        PortalClose::Failed
     }
 }
 
@@ -722,5 +773,121 @@ mod tests {
             OwnedValue::try_from(Value::Structure(nan_color)).unwrap(),
         );
         assert!(portal_outcome(0, &nan_results).is_err());
+    }
+
+    #[test]
+    fn pick_token_bounds_are_enforced() {
+        assert!(!is_valid_pick_token(""));
+        assert!(is_valid_pick_token("x"));
+        // A UUID, the frontend's actual token shape.
+        assert!(is_valid_pick_token("123e4567-e89b-12d3-a456-426614174000"));
+        assert!(is_valid_pick_token(&"x".repeat(128)));
+        assert!(!is_valid_pick_token(&"x".repeat(129)));
+        // The bound is bytes: 65 two-byte chars overflow it.
+        assert!(!is_valid_pick_token(&"é".repeat(65)));
+        assert!(is_valid_pick_token(&"é".repeat(64)));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn portal_close_error_classification_pins_gone_and_failed() {
+        // Gone: the request object or its owner no longer exists.
+        for name in [
+            "org.freedesktop.DBus.Error.UnknownObject",
+            "org.freedesktop.DBus.Error.NameHasNoOwner",
+            "org.freedesktop.DBus.Error.ServiceUnknown",
+        ] {
+            assert_eq!(
+                classify_portal_close_error(Some(name), None),
+                PortalClose::Gone,
+                "{name}"
+            );
+            // Detail text never demotes a gone name.
+            assert_eq!(
+                classify_portal_close_error(Some(name), Some("anything")),
+                PortalClose::Gone,
+                "{name}"
+            );
+        }
+        // GDBus's missing-object shape: UnknownMethod plus its detail.
+        assert_eq!(
+            classify_portal_close_error(
+                Some("org.freedesktop.DBus.Error.UnknownMethod"),
+                Some(
+                    "Object does not exist at path “/org/freedesktop/portal/desktop/request/1_2/x”"
+                ),
+            ),
+            PortalClose::Gone
+        );
+        // Failed: a bare UnknownMethod / UnknownInterface can be a live,
+        // nonconforming Request object without Close; it stays supervised.
+        for (name, detail) in [
+            (Some("org.freedesktop.DBus.Error.UnknownMethod"), None),
+            (
+                Some("org.freedesktop.DBus.Error.UnknownMethod"),
+                Some("No such method 'Close'"),
+            ),
+            (Some("org.freedesktop.DBus.Error.UnknownInterface"), None),
+            (
+                Some("org.freedesktop.DBus.Error.UnknownInterface"),
+                Some("Object does not exist at path “/x”"),
+            ),
+            (Some("org.freedesktop.DBus.Error.AccessDenied"), None),
+            (Some("org.freedesktop.portal.Error.Failed"), None),
+            // Detail alone proves nothing without a gone name.
+            (None, Some("Object does not exist at path “/x”")),
+            (None, None),
+        ] {
+            assert_eq!(
+                classify_portal_close_error(name, detail),
+                PortalClose::Failed,
+                "{name:?} {detail:?}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn portal_response_codes_above_two_are_failures_naming_the_code() {
+        use std::collections::HashMap;
+        for code in [3, 4, u32::MAX] {
+            assert_eq!(
+                portal_outcome(code, &HashMap::new()),
+                Err(failed(format!(
+                    "The desktop portal ended the color pick without a color (response {code})."
+                ))),
+                "response {code}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn malformed_portal_colors_are_failures_not_colors() {
+        use std::collections::HashMap;
+        use zbus::zvariant::{OwnedValue, Structure, Value};
+
+        let outcome_for = |value: Value| {
+            let mut results = HashMap::new();
+            results.insert("color".to_string(), OwnedValue::try_from(value).unwrap());
+            portal_outcome(0, &results)
+        };
+        // Not a structure at all.
+        assert!(outcome_for(Value::F64(0.5)).is_err());
+        assert!(outcome_for(Value::from("336699")).is_err());
+        // Wrong arity.
+        assert!(outcome_for(Value::Structure(Structure::from((0.2, 0.4)))).is_err());
+        assert!(outcome_for(Value::Structure(Structure::from((0.2, 0.4, 0.6, 0.8)))).is_err());
+        // Wrong field types, even numeric ones.
+        assert!(outcome_for(Value::Structure(Structure::from((51_i32, 102, 153)))).is_err());
+        assert!(outcome_for(Value::Structure(Structure::from(("0.2", "0.4", "0.6")))).is_err());
+        // Non-finite channels beyond NaN.
+        assert!(outcome_for(Value::Structure(Structure::from((f64::INFINITY, 0.4, 0.6)))).is_err());
+        assert!(outcome_for(Value::Structure(Structure::from((
+            0.2,
+            f64::NEG_INFINITY,
+            0.6
+        ))))
+        .is_err());
     }
 }

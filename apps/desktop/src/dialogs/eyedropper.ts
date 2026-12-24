@@ -215,31 +215,65 @@ export async function pickScreenColor(deps: PickerDeps): Promise<PickColorOutcom
     // resolves — and the host lease expiry covers a webview dying first.
     const run: NativePickInvoke = deps.nativeInvoke ?? ((command, args) => invoke(command, args));
     const token = globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random()}`;
-    try {
-      await run("acquire_color_pick_lock", { token });
-    } catch (error) {
-      return { status: "failed", message: failureMessage(error) };
-    }
     const release = async (): Promise<void> => {
       // Total: a synchronous throw from the invoke layer must not escape
       // into the pick's cleanup and leak the lease for its full expiry.
+      // Owner-checked host-side by token, so releasing a lease that was
+      // never granted (or already stolen after expiry) is a no-op.
       try {
         await run("release_color_pick_lock", { token });
       } catch {
         // Best-effort; lease expiry is the backstop.
       }
     };
-    // The dialog may have gone away while the acquire was in flight; do
-    // not open a picker for it (a pre-aborted signal should reject, but
-    // the picker must not outlive the dialog if it presents anyway).
-    if (deps.signal?.aborted) {
-      // Bounded like every other release path.
+    const releaseBounded = async (): Promise<void> => {
       let bound: ReturnType<typeof setTimeout> | undefined;
       try {
         await Promise.race([release(), new Promise<void>(resolve => { bound = setTimeout(resolve, 2_000); })]);
       } finally {
         clearTimeout(bound);
       }
+    };
+    // Bound the acquire like every other lock round-trip (2 s, the release
+    // bound): it is a local IPC call to a host mutex, so a healthy grant
+    // lands in milliseconds, while an unbounded await on a hung invoke
+    // would leave the form locked with Cancel disabled for good. On
+    // timeout or rejection, fire the token-scoped release anyway: the
+    // host may have granted the lease before the reply was lost, and the
+    // owner check makes the release a no-op if it never did. A grant that
+    // lands only after the timeout releases itself on settle, so the
+    // lease cannot leak for its full expiry either way.
+    const acquire = (async (): Promise<void> => { await run("acquire_color_pick_lock", { token }); })();
+    let acquireBound: ReturnType<typeof setTimeout> | undefined;
+    const acquired = await Promise.race([
+      acquire.then(
+        () => ({ ok: true as const }),
+        (error: unknown) => ({ ok: false as const, timedOut: false as const, error }),
+      ),
+      new Promise<{ ok: false; timedOut: true }>(resolve => {
+        acquireBound = setTimeout(() => resolve({ ok: false, timedOut: true }), 2_000);
+      }),
+    ]);
+    clearTimeout(acquireBound);
+    if (!acquired.ok) {
+      if (acquired.timedOut) {
+        // Timed out: if the grant still lands late, release it then too
+        // (the release below may have been processed before the grant).
+        void acquire.then(release, () => {});
+      }
+      await releaseBounded();
+      return {
+        status: "failed",
+        message: acquired.timedOut
+          ? "The system color picker could not start in time; try picking again."
+          : failureMessage(acquired.error),
+      };
+    }
+    // The dialog may have gone away while the acquire was in flight; do
+    // not open a picker for it (a pre-aborted signal should reject, but
+    // the picker must not outlive the dialog if it presents anyway).
+    if (deps.signal?.aborted) {
+      await releaseBounded();
       return { status: "cancelled" };
     }
     return pickWithWebEyeDropper(ctor, deps.signal, undefined, release);

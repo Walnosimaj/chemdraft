@@ -227,7 +227,9 @@ describe("windows host pick lock", () => {
   it("a denied lock fails without opening the picker", async () => {
     let opened = false;
     class Fake { async open() { opened = true; return { sRGBHex: "#010203" }; } }
-    const nativeInvoke = vi.fn(async (command: string) => {
+    const calls: [string, string][] = [];
+    const nativeInvoke = vi.fn(async (command: string, args?: Record<string, unknown>) => {
+      calls.push([command, String(args?.token)]);
       if (command === "acquire_color_pick_lock") {
         throw { kind: "failed", message: "A system color pick is already in progress." };
       }
@@ -235,7 +237,88 @@ describe("windows host pick lock", () => {
     await expect(pickScreenColor({ platform: "windows", nativeAvailable: true, nativeInvoke, eyeDropper: Fake }))
       .resolves.toEqual({ status: "failed", message: "A system color pick is already in progress." });
     expect(opened).toBe(false);
-    expect(nativeInvoke).toHaveBeenCalledTimes(1);
+    // A token-scoped release still fires: owner-checked host-side, it is a
+    // no-op for a lease that was never granted, and frees one whose grant
+    // reply was lost (next test).
+    expect(calls.map(([command]) => command)).toEqual(["acquire_color_pick_lock", "release_color_pick_lock"]);
+    expect(calls[1]![1]).toBe(calls[0]![1]);
+  });
+
+  it("a rejection after the host granted the lease still releases it", async () => {
+    // The grant landed host-side but its reply was lost, so the invoke
+    // rejects. Without the token-scoped release the lease would leak for
+    // its full expiry and every later pick would report in-progress.
+    let opened = false;
+    class Fake { async open() { opened = true; return { sRGBHex: "#010203" }; } }
+    let holder: string | null = null;
+    let loseReply = true;
+    const nativeInvoke = vi.fn(async (command: string, args?: Record<string, unknown>) => {
+      const token = String(args?.token);
+      if (command === "acquire_color_pick_lock") {
+        if (holder !== null) throw { kind: "failed", message: "A system color pick is already in progress." };
+        holder = token;
+        if (loseReply) { loseReply = false; throw new Error("ipc reply lost"); }
+      }
+      if (command === "release_color_pick_lock" && holder === token) holder = null;
+    });
+    const outcome = await pickScreenColor({ platform: "windows", nativeAvailable: true, nativeInvoke, eyeDropper: Fake });
+    expect(outcome.status).toBe("failed");
+    expect(opened).toBe(false);
+    expect(holder).toBeNull();
+    // The lock is really free: a later pick acquires and picks.
+    await expect(pickScreenColor({ platform: "windows", nativeAvailable: true, nativeInvoke, eyeDropper: Fake }))
+      .resolves.toEqual({ status: "picked", hex: "#010203" });
+  });
+
+  it("a hung lock acquire times out, releases its token, and never opens", async () => {
+    vi.useFakeTimers();
+    try {
+      let opened = false;
+      class Fake { async open() { opened = true; return { sRGBHex: "#010203" }; } }
+      const calls: [string, string][] = [];
+      const nativeInvoke = vi.fn((command: string, args?: Record<string, unknown>) => {
+        calls.push([command, String(args?.token)]);
+        return command === "acquire_color_pick_lock"
+          ? new Promise<void>(() => {})
+          : Promise.resolve();
+      });
+      const pending = pickScreenColor({ platform: "windows", nativeAvailable: true, nativeInvoke, eyeDropper: Fake });
+      await vi.advanceTimersByTimeAsync(2_000);
+      await expect(pending).resolves.toEqual(
+        { status: "failed", message: "The system color picker could not start in time; try picking again." });
+      expect(opened).toBe(false);
+      expect(calls.map(([command]) => command)).toEqual(["acquire_color_pick_lock", "release_color_pick_lock"]);
+      expect(calls[1]![1]).toBe(calls[0]![1]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("a grant landing after the acquire timeout releases itself", async () => {
+    vi.useFakeTimers();
+    try {
+      class Fake { async open() { return { sRGBHex: "#010203" }; } }
+      let grantAcquire!: () => void;
+      const calls: [string, string][] = [];
+      const nativeInvoke = vi.fn((command: string, args?: Record<string, unknown>) => {
+        calls.push([command, String(args?.token)]);
+        return command === "acquire_color_pick_lock"
+          ? new Promise<void>(resolve => { grantAcquire = resolve; })
+          : Promise.resolve();
+      });
+      const pending = pickScreenColor({ platform: "windows", nativeAvailable: true, nativeInvoke, eyeDropper: Fake });
+      await vi.advanceTimersByTimeAsync(2_000);
+      await expect(pending).resolves.toEqual(
+        { status: "failed", message: "The system color picker could not start in time; try picking again." });
+      // Timeout release fired first; the late grant must release again,
+      // or the lease leaks (the first release preceded the grant).
+      expect(calls.map(([command]) => command)).toEqual(["acquire_color_pick_lock", "release_color_pick_lock"]);
+      grantAcquire();
+      await vi.waitFor(() => expect(calls).toHaveLength(3));
+      expect(calls[2]).toEqual(["release_color_pick_lock", calls[0]![1]]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("release waits for open() to settle, not the timeout outcome", async () => {

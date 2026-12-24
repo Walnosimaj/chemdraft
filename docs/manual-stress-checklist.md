@@ -1914,65 +1914,8 @@ whole-molecule cleanup with the existing behavior, and check save/reopen and exp
   restart and check that the swatch retains its color.
 - Export a drawing with colored objects and formatted, differently colored text runs as CDXML.
   Reopen it and check that the text, style runs and colors survive.
-- Open a Custom Color slot and choose Eyedropper: the system picker appears (macOS sampler,
-  Windows webview picker, Linux desktop portal), with no screen-recording permission prompt.
-  Pick a known color outside ChemDraft (e.g. a solid swatch of known hex) and compare the exact value in Hex/RGB mode (CMYK is approximate, one decimal): it lands
-  straight in the form in the current mode, with no confirmation step; OK then commits
-  the picked color and Cancel discards it.
-  While the picker is up the whole form is locked ("Picking…", mode select, inputs,
-  Clear/Cancel/OK disabled) and Cmd/Ctrl+W reaching the webview does not close the
-  dialog (verify per platform whether the native menu accelerator bypasses the
-  webview guard; the titlebar/menu close below is the intentional abandonment
-  path, not a failure of this check). Choose Eyedropper again and
-  press Esc (each platform): the form is unchanged and still open, with focus back on the
-  Eyedropper button (on Windows a sub-300 ms Esc may instead show "could not be opened"
-  — the instant-AbortError discrimination — with the form still unchanged). On Linux with no portal running, the failure is shown in the dialog
-  instead of looking like a cancel. Portal backends differ on Esc: GNOME reports a
-  cancellation; wlroots/Sway (xdg-desktop-portal-wlr) surfaces Esc as portal response 2,
-  which shows the neutral "The color pick ended without a color." with the form unchanged
-  (indistinguishable from a real failure, so it is never reported as a cancel); KDE
-  reports cancelled for any failed KWin reply. These two are protocol-level
-  exceptions to "failures distinct from cancellations" and need explicit
-  maintainer sign-off before merge, not silent acceptance. Verify the Esc
-  wording on GNOME, KDE, and a wlroots compositor. On Windows, a webview runtime whose EyeDropper rejects instantly
-  (WebView2 158) shows "could not be opened" as a failure, not a cancel; verify on the
-  current runtime. On Windows with no webview EyeDropper, no Eyedropper
-  button shows. Close the dialog window itself mid-pick (titlebar/menu), reopen, and pick
-  again: no second system picker stacks on the first. On Windows closing the
-  dialog aborts the pick only if the webview unmounts cleanly; if the host
-  destroys it, the lease is held until expiry, so the reopened dialog may
-  report a pick is already in progress (bounded by the 900 s lease) instead
-  of picking again immediately — either outcome is correct, stacking is not. On macOS the abandoned
-  pick stays in flight until the sampler itself answers — the 600 s timeout only ends
-  the wait, it does not release the pick — so the reopened dialog reports a pick is
-  already in progress instead of picking again. Bounded exception on every platform:
-  after the 900 s lease a still-live abandoned picker can be stacked on, so a dead
-  holder never disables picking until restart. On Linux the outcome resolves when
-  the portal answers or at the 600 s timeout; the lock is then held until the
-  portal request closes, its answer arrives, or the supervision/lease bound is
-  reached, whichever comes first. If closing fails (600 s response timeout, 30 s
-  call timeout, or a failed re-subscribe), supervised cleanup retries the close
-  and watches for the answer, holding "already in progress" meanwhile (bounded,
-  never until app restart; correct in-progress behavior between 600 s and the
-  bound is not a failure). A portal that
-  ignores the handle token is followed to its returned request handle instead of
-  failing. On Windows the app-wide host lock (not the per-dialog guard) is what makes
-  the second dialog report "already in progress"; verify with two real dialog windows. If a Cancel/Close send
-  itself fails, the error shows in the dialog and Cancel works again (retry closes);
-  Eyedropper re-enables once any action the cancel interrupted has settled. With a pick
-  up in one Custom Color dialog, start one in another tab's dialog: it reports a pick is already in progress
-  instead of stacking (with a modal system picker up this may only be reachable
-  via the abandoned/hung/timed-out picker routes above — use those). Force a
-  picker failure on macOS and Windows too (not just Linux):
-  each shows its message in the dialog, distinct from an Esc cancel. (Fault-injection
-  items above — portal-close failure, Cancel/Close send failure, forced picker failure,
-  600 s timeouts, the 900 s lease-stacking exception, and the portal handle-token
-  fallback — need a shortened-timeout/fault-injected build or a stopped portal;
-  they are not reachable from the stock UI.) Also spot-check the shared cancel paths
-  this slice touched: Skip tour during a pending tour command, Cancel during a pending
-  export, and Cancel during a pending page-size apply — a successful cancel closes the
-  dialog; with a fault-injected cancel-send failure the dialog stays open, shows the
-  error, and Cancel can retry while the interrupted action settles.
+- Eyedropper checks are in the 1.3 hands-on pass below ("Custom color eyedropper"), which
+  runs on macOS, Windows, and Linux; they are not part of this 1.2 pass.
 
 ### Double and triple bond tools
 
@@ -2034,6 +1977,81 @@ whole-molecule cleanup with the existing behavior, and check save/reopen and exp
 - Use File > Open to open a binary `.cdx` with known structures. Check bonds, labels and any import
   warnings against the source. Open a truncated CDX: it reports an import failure. On Windows use
   the file chooser or Open With; the installer does not register `.cdx` as an association.
+
+## 1.3 hands-on pass (macOS, Windows, and Linux)
+
+Run each section on all three systems — Linux included; a section here is not done because it
+passed on macOS and Windows. The eyedropper targets 1.3 and its Linux path (desktop portal) is
+a first-class check, not an afterthought to the 1.2 pass above.
+
+### Custom color eyedropper (macOS, Windows, and Linux)
+
+- Open a Custom Color slot and choose Eyedropper: the system picker appears (macOS sampler,
+  Windows webview picker, Linux desktop portal), with no screen-recording permission prompt.
+  Pick a known color outside ChemDraft (e.g. a solid swatch of known hex) and compare the exact value in Hex/RGB mode (CMYK is approximate, one decimal): it lands
+  straight in the form in the current mode, with no confirmation step; OK then commits
+  the picked color and Cancel discards it.
+  While the picker is up the whole form is locked ("Picking…", mode select, inputs,
+  Clear/Cancel/OK disabled) and Cmd/Ctrl+W reaching the webview does not close the
+  dialog (verify per platform whether the native menu accelerator bypasses the
+  webview guard; the titlebar/menu close below is the intentional abandonment
+  path, not a failure of this check). Choose Eyedropper again and
+  press Esc (each platform): the form is unchanged and still open, with focus back on the
+  Eyedropper button (on Windows a sub-300 ms Esc may instead show "could not be opened"
+  — the instant-AbortError discrimination — with the form still unchanged). On Linux with no portal running, the failure is shown in the dialog
+  instead of looking like a cancel. Portal backends differ on Esc: GNOME reports a
+  cancellation; wlroots/Sway (xdg-desktop-portal-wlr) surfaces Esc as portal response 2,
+  which shows the neutral "The color pick ended without a color." with the form unchanged
+  (indistinguishable from a real failure, so it is never reported as a cancel); KDE
+  reports cancelled for any failed KWin reply. These two are protocol-level
+  exceptions to "failures distinct from cancellations" and need explicit
+  maintainer sign-off before merge, not silent acceptance. Verify the Esc
+  wording on GNOME, KDE, and a wlroots compositor. On Windows, a webview runtime whose EyeDropper rejects instantly
+  (WebView2 158) shows "could not be opened" as a failure, not a cancel; verify on the
+  current runtime. On Windows with no webview EyeDropper, no Eyedropper
+  button shows. Close the dialog window itself mid-pick (titlebar/menu), reopen, and pick
+  again: no second system picker stacks on the first. On Windows closing the
+  dialog aborts the pick only if the webview unmounts cleanly; if the host
+  destroys it, the lease is held until expiry, so the reopened dialog may
+  report a pick is already in progress (bounded by the 900 s lease) instead
+  of picking again immediately — either outcome is correct, stacking is not. On macOS the abandoned
+  pick stays in flight until the sampler itself answers — the 600 s timeout only ends
+  the wait, it does not release the pick — so the reopened dialog reports a pick is
+  already in progress instead of picking again. Bounded exception on every platform:
+  after the 900 s lease a still-live abandoned picker can be stacked on, so a dead
+  holder never disables picking until restart. On Linux the outcome resolves when
+  the portal answers or at the 600 s timeout; the lock is then held until the
+  portal request closes, its answer arrives, or the supervision/lease bound is
+  reached, whichever comes first. If closing fails (600 s response timeout, 30 s
+  call timeout, or a failed re-subscribe), supervised cleanup retries the close
+  and watches for the answer, holding "already in progress" meanwhile (bounded,
+  never until app restart; correct in-progress behavior between 600 s and the
+  bound is not a failure). A portal that
+  ignores the handle token is followed to its returned request handle instead of
+  failing. On Windows the app-wide host lock (not the per-dialog guard) is what makes
+  the second dialog report "already in progress"; verify with two real dialog windows. If a Cancel/Close send
+  itself fails, the error shows in the dialog and Cancel works again (retry closes);
+  Eyedropper re-enables once any action the cancel interrupted has settled. With a pick
+  up in one Custom Color dialog, start one in another tab's dialog: it reports a pick is already in progress
+  instead of stacking (with a modal system picker up this may only be reachable
+  via the abandoned/hung/timed-out picker routes above — use those). Force a
+  picker failure on macOS and Windows too (not just Linux):
+  each shows its message in the dialog, distinct from an Esc cancel. (Fault-injection
+  items above — portal-close failure, Cancel/Close send failure, forced picker failure,
+  600 s timeouts, the 900 s lease-stacking exception, and the portal handle-token
+  fallback — need a shortened-timeout/fault-injected build or a stopped portal;
+  they are not reachable from the stock UI.) Also spot-check the shared cancel paths
+  this slice touched: Skip tour during a pending tour command, Cancel during a pending
+  export, and Cancel during a pending page-size apply — a successful cancel closes the
+  dialog; with a fault-injected cancel-send failure the dialog stays open, shows the
+  error, and Cancel can retry while the interrupted action settles.
+- On Linux in a minimal session where xdg-desktop-portal is installed and activatable but not
+  yet running (e.g. a bare wlroots compositor, portal not started by the session), the first
+  Eyedropper pick activates the portal and picks normally instead of failing; with no portal
+  installed at all, the failure message names the portal error and the form stays unchanged.
+  (Fault-injected, Windows: a lock acquire that hangs or whose reply is lost after the host
+  granted it fails within about 2 s with "could not start in time" or the invoke error, the
+  form unlocks, and the next pick is not blocked by a leaked lease.)
 
 ## Preferences > Keyboard
 

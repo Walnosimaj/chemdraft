@@ -703,6 +703,20 @@ drawing, and Clear invokes the slot's registered clear command. Changing slots r
 previous draft; reopening the same slot retains it. Settings notifications and storage events
 refresh every palette webview. No plugin API or dialog-owner permission is broadened.
 
+The form's Eyedropper button picks a screen color with each platform's own system picker —
+macOS `NSColorSampler`, Linux the desktop portal's `Screenshot.PickColor` (activated on demand,
+subscribed before the call), Windows the webview's EyeDropper API — so no platform captures the
+screen and none needs a screen-recording permission. A pick lands directly in the form in its
+current mode with no confirmation step; Esc leaves the form unchanged, and failures show their
+message instead of masquerading as a cancellation (the portal's neutral response-2 wording is
+the documented exception). Two dedicated capabilities, granted only to
+`dialog-main-customColor-*` windows, carry this: `color-picker` (macOS and Linux,
+`allow-pick-screen-color`) for the native command, and `color-picker-lock` (Windows,
+`allow-acquire-color-pick-lock` / `allow-release-color-pick-lock`) for the app-wide host lock
+taken around the webview picker, since each dialog is its own webview realm. The host re-checks
+the caller label behind both grants, bounds the lock token, and holds one owner-checked pick
+lease process-wide (900 s expiry) so two dialogs cannot stack system pickers on any platform.
+
 ## App handoff
 
 Rust opens the document-owned `appHandoff` window through the shared dialog host. It uses
