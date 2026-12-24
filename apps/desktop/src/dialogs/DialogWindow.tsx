@@ -62,6 +62,10 @@ function DialogWindowContent({ hostId }: { hostId: string }) {
   const actionPending = useRef(false);
   const cancellationRequested = useRef(false);
   const pendingRequestId = useRef<string | undefined>(undefined);
+  // Receipt for an action interrupted by a cancel whose send is still in
+  // flight: replayed if the cancel send fails and the dialog stays open.
+  const interruptedReceipt = useRef<DialogMessage | undefined>(undefined);
+  const messageHandler = useRef<((message: DialogMessage) => void) | undefined>(undefined);
   const readySession = useRef<string | undefined>(undefined);
   const contentObservation = useRef<(() => void) | undefined>(undefined);
   const contentGeneration = useRef(0);
@@ -93,7 +97,7 @@ function DialogWindowContent({ hostId }: { hostId: string }) {
     let stopped = false;
     let stop: (() => void) | undefined;
     let latest: DialogMessage | undefined;
-    void subscribeDialogHost(hostId, message => {
+    const handleMessage = (message: DialogMessage) => {
       if (stopped) return;
       if (message.type === "snapshot") {
         if (latest && (message.sessionId !== latest.sessionId || message.snapshotRevision < latest.snapshotRevision)) return;
@@ -140,6 +144,10 @@ function DialogWindowContent({ hostId }: { hostId: string }) {
         clearTimeout(pending.timer);
         if (message.data.status === "preview" && message.data.preview) pending.resolve(message.data.preview);
         else pending.reject(new Error(message.data.error ?? "Preview unavailable"));
+      } else if (latest && cancellationRequested.current && latest.dialogKind !== "guidedTour" && sameDialog(message, latest) && message.type === "result" && message.requestId === pendingRequestId.current) {
+        // Late receipt after Cancel: ignored if the cancel lands (window
+        // closes), replayed if the cancel send fails (see sendAction).
+        interruptedReceipt.current = message;
       } else if (latest && (!cancellationRequested.current || latest.dialogKind === "guidedTour") && sameDialog(message, latest) && message.type === "result" && message.requestId === pendingRequestId.current) {
         if (message.data.status === "accepted") {
           clearTimeout(actionTimer.current);
@@ -170,7 +178,9 @@ function DialogWindowContent({ hostId }: { hostId: string }) {
         setNotice(message.data.notice);
         setError(message.data.error);
       }
-    }).then(unlisten => { if (stopped) unlisten(); else stop = unlisten; }).catch(e => { if (!stopped) setError(String(e)); });
+    };
+    messageHandler.current = handleMessage;
+    void subscribeDialogHost(hostId, handleMessage).then(unlisten => { if (stopped) unlisten(); else stop = unlisten; }).catch(e => { if (!stopped) setError(String(e)); });
     return () => { stopped = true; stop?.(); clearTimeout(actionTimer.current); clearTimeout(previewTimer.current); clearPreview(); };
   }, [hostId]);
   // React committed the form, including first-field focus. Hidden webviews suspend rAF: never wait for it.
@@ -223,17 +233,24 @@ function DialogWindowContent({ hostId }: { hostId: string }) {
     if (data.action === "cancel" && snapshot.dialogKind === "guidedTour") {
       if (cancellationRequested.current) return;
       cancellationRequested.current = true;
+      // A pending "Try it" keeps its receipt slot and deadline; overwriting
+      // them would orphan its receipt if this cancel send then fails.
+      const interrupted = actionPending.current;
       actionPending.current = true;
       setBusy(true);
       const requestId = crypto.randomUUID();
-      pendingRequestId.current = requestId;
-      startAcceptanceDeadline();
+      if (!interrupted) {
+        pendingRequestId.current = requestId;
+        startAcceptanceDeadline();
+      }
       void sendDialogMessage(hostId, { ...dialogEnvelope(snapshot), requestId, type: "action", data }).catch(e => {
-        if (pendingRequestId.current !== requestId) return;
-        clearTimeout(actionTimer.current);
+        if (!interrupted && pendingRequestId.current !== requestId) return;
+        if (!interrupted) {
+          clearTimeout(actionTimer.current);
+          actionPending.current = false;
+          setBusy(false);
+        }
         cancellationRequested.current = false;
-        actionPending.current = false;
-        setBusy(false);
         setError(String(e));
       });
       return;
@@ -241,17 +258,29 @@ function DialogWindowContent({ hostId }: { hostId: string }) {
     if (data.action === "cancel" || data.action === "close") {
       if (cancellationRequested.current) return;
       cancellationRequested.current = true;
-      clearTimeout(actionTimer.current);
-      pendingRequestId.current = undefined;
+      // If an action is still pending, keep its receipt slot and deadline:
+      // clearing them orphans the action if this cancel send then fails and
+      // the dialog stays open (its receipt would be ignored, form re-enabled
+      // over a host-side action that may still settle or close the window).
+      const interrupted = actionPending.current;
+      if (!interrupted) {
+        clearTimeout(actionTimer.current);
+        pendingRequestId.current = undefined;
+      }
       // Clear any stale error first so a failed send always surfaces as a
       // change; on failure the dialog stays open and must be usable again.
       setError(undefined);
       void sendDialogMessage(hostId, { ...dialogEnvelope(snapshot), requestId: crypto.randomUUID(), type: "action", data })
         .catch(e => {
           cancellationRequested.current = false;
-          actionPending.current = false;
-          setBusy(false);
+          if (!interrupted) {
+            actionPending.current = false;
+            setBusy(false);
+          }
           setError(String(e));
+          const receipt = interruptedReceipt.current;
+          interruptedReceipt.current = undefined;
+          if (receipt) messageHandler.current?.(receipt);
         });
       return;
     }

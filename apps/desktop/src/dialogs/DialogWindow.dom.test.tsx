@@ -475,3 +475,19 @@ it("recovers when the cancel send fails: error shows and Cancel can retry", asyn
   await act(async () => button("Cancel").click());
   expect(cancels()).toHaveLength(2);
 });
+
+it("cancel interrupting a pending action keeps it pending when the cancel send fails", async () => {
+  const button = (text: string) => [...container.querySelectorAll<HTMLButtonElement>("button")].find(b => b.textContent === text)!;
+  await act(async () => button("Apply").click());
+  const apply = host.send.mock.calls.at(-1)![1] as DialogMessage;
+  expect(button("Apply").disabled).toBe(true);
+  host.send.mockRejectedValueOnce(new Error("Cancel send failed"));
+  await act(async () => button("Cancel").click());
+  expect(container.textContent).toContain("Cancel send failed");
+  // The interrupted action is still pending: form stays locked and its
+  // receipt still lands instead of being orphaned.
+  expect(button("Apply").disabled).toBe(true);
+  await act(async () => host.receive!({ ...snapshot, type: "result", requestId: apply.requestId, data: { status: "error", error: "Apply failed" } }));
+  expect(container.textContent).toContain("Apply failed");
+  expect(button("Apply").disabled).toBe(false);
+});

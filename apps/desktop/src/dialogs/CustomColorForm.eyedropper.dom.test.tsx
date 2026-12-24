@@ -32,7 +32,10 @@ describe("CustomColorForm eyedropper", () => {
     await render({ onSubmit: submit, pickColor: async () => outcome });
 
     button("Eyedropper").focus();
-    await act(async () => button("Eyedropper").click());
+    // Browsers drop focus to <body> when the button disables mid-pick; jsdom
+    // keeps it, so move it explicitly to pin the restore branch.
+    document.body.tabIndex = -1;
+    await act(async () => { const click = button("Eyedropper").click(); document.body.focus(); return click; });
     // No "Use this color" step: the pick is already in the form.
     expect(inputs()).toEqual(["#336699"]);
     expect([...element.querySelectorAll("button")].some(b => b.textContent === "Use this color")).toBe(false);
@@ -119,6 +122,17 @@ describe("CustomColorForm eyedropper", () => {
       button("Eyedropper").dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
     });
     expect(cancel).toHaveBeenCalledTimes(1);
+  });
+
+  it("swallows Cmd+W while picking on macOS", async () => {
+    let settle!: (outcome: PickColorOutcome) => void;
+    const pending = new Promise<PickColorOutcome>(resolve => { settle = resolve; });
+    await render({ platform: "macos", pickColor: () => pending });
+    await act(async () => button("Eyedropper").click());
+    const event = new KeyboardEvent("keydown", { key: "w", metaKey: true, bubbles: true, cancelable: true });
+    await act(async () => { document.body.dispatchEvent(event); });
+    expect(event.defaultPrevented).toBe(true);
+    await act(async () => settle({ status: "cancelled" }));
   });
 
   it("survives a synchronously throwing picker and a double-click", async () => {
