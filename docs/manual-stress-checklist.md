@@ -1914,6 +1914,12 @@ whole-molecule cleanup with the existing behavior, and check save/reopen and exp
   restart and check that the swatch retains its color.
 - Export a drawing with colored objects and formatted, differently colored text runs as CDXML.
   Reopen it and check that the text, style runs and colors survive.
+- Open a Custom Color slot and choose Eyedropper: the system picker appears (macOS sampler,
+  Windows webview picker, Linux desktop portal), with no screen-recording permission prompt.
+  Pick a color outside ChemDraft: it lands straight in the form in the current Hex/RGB/CMYK
+  mode, with no confirmation step. Reopen, choose Eyedropper, press Esc: the form is unchanged
+  and still open. On Linux with no portal running, the failure is shown in the dialog instead
+  of looking like a cancel.
 
 ### Double and triple bond tools
 

@@ -60,6 +60,7 @@ mod plugin_panel_acl_tests;
 mod plugin_starter;
 mod problem_reports;
 mod resizable_toolset_zoom;
+mod color_picker;
 mod screen_capture;
 mod shortcut_recording_menu;
 mod structure_search;
@@ -2110,6 +2111,7 @@ pub fn run() {
             ocsr_engine::ocsr_engine_uninstall,
             ocsr_engine::ocsr_recognize_image,
             ocsr_engine::ocsr_recognize_cancel,
+            color_picker::pick_screen_color,
             screen_capture::screen_capture_available,
             screen_capture::screen_capture_permission_status,
             screen_capture::request_screen_capture_permission,
@@ -21970,7 +21972,8 @@ mod tests {
             include_str!("../capabilities/quit-prompt.json"),
             include_str!("../capabilities/download-diagnosis.json"),
             include_str!("../capabilities/external-tools.json"),
-            include_str!("../capabilities/plugin-starter.json")
+            include_str!("../capabilities/plugin-starter.json"),
+            include_str!("../capabilities/color-picker.json")
         );
 
         let handler_start = lib_source

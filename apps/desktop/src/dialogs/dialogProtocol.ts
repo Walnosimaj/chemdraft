@@ -357,7 +357,9 @@ export function validateDialogDelivery(value: unknown, sender: string, snapshot:
   return sender === expected ? message : undefined;
 }
 export function detectDialogPlatform(): DialogPlatform {
-  return typeof navigator !== "undefined" && /Mac/.test(navigator.platform) ? "macos" : "windows";
+  if (typeof navigator === "undefined") return "windows";
+  if (/Mac/.test(navigator.platform)) return "macos";
+  return /Linux/.test(navigator.platform) ? "linux" : "windows";
 }
 export function dialogEnvelope(message: DialogEnvelope): DialogEnvelope {
   const { protocolVersion, ownerWindowId, documentTabId, dialogKind, sessionId, requestId, snapshotRevision } = message;

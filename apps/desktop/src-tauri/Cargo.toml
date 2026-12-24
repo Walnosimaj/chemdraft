@@ -142,7 +142,8 @@ block2 = "0.6"
 dirs = "6"
 objc2 = { version = "0.6", default-features = false }
 objc2-app-kit = { version = "0.3.2", default-features = false, features = [
-  "NSAlert", "NSApplication", "NSButton", "NSControl", "NSEvent", "NSGraphics",
+  "NSAlert", "NSApplication", "NSButton", "NSColor", "NSColorSampler", "NSColorSpace",
+  "NSControl", "NSEvent", "NSGraphics",
   "NSMenu", "NSMenuItem", "NSOpenPanel", "NSPasteboard", "NSResponder", "NSRunningApplication",
   "NSSavePanel", "NSScrollView", "NSText",
   "NSTextContainer", "NSTextView", "NSView", "NSWindow", "block2",

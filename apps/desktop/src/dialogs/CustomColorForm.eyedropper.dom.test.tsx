@@ -3,25 +3,37 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { describe, expect, it, vi } from "vitest";
 import { CustomColorForm } from "./CustomColorForm";
+import type { PickColorOutcome } from "./eyedropper";
 
 describe("CustomColorForm eyedropper", () => {
-  it("previews magnified before confirming, and hides without EyeDropper", async () => {
+  it("applies a pick straight into the form; Esc leaves it unchanged; failures show", async () => {
     const element = document.createElement("div"); document.body.append(element);
     const root = createRoot(element);
-    class Fake { async open() { return { sRGBHex: "#336699" }; } }
     const submit = vi.fn();
-    await act(async () => root.render(<CustomColorForm initial={{ title: "Color", swatch: 1, slot: 1, color: "#111111" }}
-      eyedropper={Fake} onSubmit={submit} onCancel={() => {}} onClear={() => {}} />));
+    let outcome: PickColorOutcome = { status: "picked", hex: "#336699" };
+    const render = () => act(async () => root.render(
+      <CustomColorForm initial={{ title: "Color", swatch: 1, slot: 1, color: "#111111" }}
+        platform="macos" pickColor={async () => outcome}
+        onSubmit={submit} onCancel={() => {}} onClear={() => {}} />));
     const button = (text: string) => [...element.querySelectorAll("button")].find(b => b.textContent === text)!;
+    const hexInput = () => element.querySelector<HTMLInputElement>("input")!.value;
+
+    await render();
     await act(async () => button("Eyedropper").click());
-    expect(element.querySelector('[aria-label="Magnified preview of #336699"]')).not.toBeNull();
-    expect(element.querySelector<HTMLInputElement>("input")!.value).toBe("#111111");
-    await act(async () => button("Use this color").click());
-    expect(element.querySelector<HTMLInputElement>("input")!.value).toBe("#336699");
+    // No "Use this color" step: the pick is already in the form.
+    expect(hexInput()).toBe("#336699");
+    expect([...element.querySelectorAll("button")].some(b => b.textContent === "Use this color")).toBe(false);
     expect(submit).not.toHaveBeenCalled();
-    await act(async () => root.render(<CustomColorForm initial={{ title: "Color", swatch: 1, slot: 1, color: "#111111" }}
-      eyedropper={null} onSubmit={submit} onCancel={() => {}} onClear={() => {}} />));
-    expect([...element.querySelectorAll("button")].some(b => b.textContent === "Eyedropper")).toBe(false);
+
+    outcome = { status: "cancelled" };
+    await act(async () => button("Eyedropper").click());
+    expect(hexInput()).toBe("#336699");
+    expect(element.querySelector('[role="alert"]')).toBeNull();
+
+    outcome = { status: "failed", message: "The system color picker could not be opened." };
+    await act(async () => button("Eyedropper").click());
+    expect(hexInput()).toBe("#336699");
+    expect(element.querySelector('[role="alert"]')?.textContent).toContain("could not be opened");
     await act(async () => root.unmount());
   });
 });

@@ -1,0 +1,269 @@
+//! System screen color picker behind the Custom Color dialog's Eyedropper
+//! button (maintainer direction, PR #677). Each platform uses its own picker,
+//! so no platform captures the screen and none needs a screen-recording
+//! permission: macOS `NSColorSampler`, Linux the desktop portal's
+//! `Screenshot.PickColor`. Windows does not call this command — the webview's
+//! EyeDropper API is its system picker — so here it reports Unsupported, a
+//! clear failure rather than a silent cancellation.
+//!
+//! Cancellation (Esc in the system picker) is a normal outcome, distinct from
+//! failure: the frontend leaves the form unchanged on Cancelled and shows the
+//! message on error.
+
+use serde::Serialize;
+#[cfg(target_os = "macos")]
+use tauri::AppHandle;
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(tag = "status", rename_all = "camelCase")]
+pub(crate) enum PickColorResponse {
+    // Constructed only by the macOS/Linux implementations; elsewhere the
+    // command reports Unsupported (the webview picker is that platform's).
+    #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
+    Picked { hex: String },
+    #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
+    Cancelled,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(tag = "kind", content = "message", rename_all = "camelCase")]
+pub(crate) enum PickColorError {
+    // Only non-macOS/Linux builds construct this; the frontend never calls
+    // the command there, so reaching it is a wiring bug worth surfacing.
+    #[cfg_attr(any(target_os = "macos", target_os = "linux"), allow(dead_code))]
+    Unsupported(String),
+    #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
+    Failed(String),
+}
+
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
+fn failed(message: impl Into<String>) -> PickColorError {
+    PickColorError::Failed(message.into())
+}
+
+/// Unit-interval sRGB components to a `#rrggbb` string, clamped and rounded.
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
+fn hex_from_unit_rgb(red: f64, green: f64, blue: f64) -> String {
+    let channel = |value: f64| (value.clamp(0.0, 1.0) * 255.0).round() as u8;
+    format!("#{:02x}{:02x}{:02x}", channel(red), channel(green), channel(blue))
+}
+
+#[tauri::command]
+pub(crate) async fn pick_screen_color(
+    #[cfg_attr(not(target_os = "macos"), allow(unused_variables))] app: tauri::AppHandle,
+) -> Result<PickColorResponse, PickColorError> {
+    #[cfg(target_os = "macos")]
+    {
+        pick_macos(app).await
+    }
+    #[cfg(target_os = "linux")]
+    {
+        pick_linux().await
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        Err(PickColorError::Unsupported(
+            "This platform's color picker is the webview EyeDropper, not the native command."
+                .to_string(),
+        ))
+    }
+}
+
+/// macOS: `NSColorSampler` presents the system magnifier; its handler runs on
+/// the main thread with the chosen color, or nil when the user presses Esc.
+/// AppKit retains the sampler until the session completes, and the sampler
+/// needs no screen-recording permission. The picked color is converted to
+/// sRGB before reading components, since the sampler may return a
+/// display-native color space.
+#[cfg(target_os = "macos")]
+async fn pick_macos(app: AppHandle) -> Result<PickColorResponse, PickColorError> {
+    use objc2_app_kit::{NSColor, NSColorSampler, NSColorSpace};
+    use objc2::MainThreadMarker;
+    use std::sync::{mpsc, Mutex};
+
+    let (sender, receiver) = mpsc::channel::<Result<PickColorResponse, PickColorError>>();
+    let sender = Mutex::new(Some(sender));
+    app.run_on_main_thread(move || {
+        // run_on_main_thread guarantees the main thread; the marker is how
+        // AppKit types assert it. Without it, fail clearly instead of
+        // presenting UI off-thread.
+        if MainThreadMarker::new().is_none() {
+            if let Some(sender) = sender.lock().ok().and_then(|mut slot| slot.take()) {
+                let _ = sender.send(Err(failed(
+                    "The system color picker could not start on the main thread.",
+                )));
+            }
+            return;
+        }
+        let handler = block2::RcBlock::new(move |color: *mut NSColor| {
+            let outcome = match unsafe { color.as_ref() } {
+                // Esc: AppKit calls the handler with nil.
+                None => Ok(PickColorResponse::Cancelled),
+                Some(color) => {
+                    let srgb: Option<objc2::rc::Retained<NSColor>> = unsafe {
+                        objc2::msg_send![color, colorUsingColorSpace: &*NSColorSpace::sRGBColorSpace()]
+                    };
+                    match srgb {
+                        Some(srgb) => {
+                            let red: f64 = unsafe { objc2::msg_send![&*srgb, redComponent] };
+                            let green: f64 = unsafe { objc2::msg_send![&*srgb, greenComponent] };
+                            let blue: f64 = unsafe { objc2::msg_send![&*srgb, blueComponent] };
+                            Ok(PickColorResponse::Picked {
+                                hex: hex_from_unit_rgb(red, green, blue),
+                            })
+                        }
+                        None => Err(failed(
+                            "The picked color could not be converted to sRGB.",
+                        )),
+                    }
+                }
+            };
+            if let Some(sender) = sender.lock().ok().and_then(|mut slot| slot.take()) {
+                let _ = sender.send(outcome);
+            }
+        });
+        let sampler = NSColorSampler::new();
+        // SAFETY: called on the main thread (checked above); the handler is
+        // retained by AppKit until it fires exactly once, with a valid
+        // NSColor pointer or nil.
+        unsafe { sampler.showSamplerWithSelectionHandler(&handler) };
+    })
+    .map_err(|error| failed(format!("The system color picker could not start: {error}")))?;
+
+    // The handler fires on the main thread, so waiting must not block it.
+    tauri::async_runtime::spawn_blocking(move || receiver.recv())
+        .await
+        .map_err(|error| failed(format!("The system color picker stopped unexpectedly: {error}")))?
+        .map_err(|_| failed("The system color picker closed without an answer."))
+}
+
+/// Linux: `org.freedesktop.portal.Screenshot.PickColor`. The portal presents
+/// its own picker (no screen-recording permission for the app) and answers on
+/// the Request object's Response signal: 0 = picked (`color` is an sRGB
+/// `(ddd)`), 1 = user cancelled, 2 = ended some other way. The signal is
+/// subscribed before the call, using the documented request-path convention,
+/// so a fast answer cannot race past us.
+#[cfg(target_os = "linux")]
+async fn pick_linux() -> Result<PickColorResponse, PickColorError> {
+    use futures_lite::StreamExt;
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
+    use zbus::{Connection, Proxy};
+
+    static NEXT_TOKEN: AtomicU64 = AtomicU64::new(0);
+
+    let connection = Connection::session()
+        .await
+        .map_err(|error| failed(format!("No session bus for the desktop portal: {error}")))?;
+    let sender = connection
+        .unique_name()
+        .ok_or_else(|| failed("The session bus gave ChemDraft no unique name."))?
+        .as_str()
+        .trim_start_matches(':')
+        .replace('.', "_");
+    let token = format!(
+        "chemdraft_pick_color_{}_{}",
+        std::process::id(),
+        NEXT_TOKEN.fetch_add(1, Ordering::Relaxed)
+    );
+    let request_path = format!("/org/freedesktop/portal/desktop/request/{sender}/{token}");
+    let request = Proxy::new(
+        &connection,
+        "org.freedesktop.portal.Desktop",
+        request_path.as_str(),
+        "org.freedesktop.portal.Request",
+    )
+    .await
+    .map_err(|error| failed(format!("The desktop portal is unavailable: {error}")))?;
+    let mut responses = request
+        .receive_signal("Response")
+        .await
+        .map_err(|error| failed(format!("The desktop portal is unavailable: {error}")))?;
+
+    let portal = Proxy::new(
+        &connection,
+        "org.freedesktop.portal.Desktop",
+        "/org/freedesktop/portal/desktop",
+        "org.freedesktop.portal.Screenshot",
+    )
+    .await
+    .map_err(|error| failed(format!("The desktop portal is unavailable: {error}")))?;
+    let mut options: HashMap<&str, Value> = HashMap::new();
+    options.insert("handle_token", Value::from(token.as_str()));
+    // Empty parent window: ChemDraft's dialog is a utility window without a
+    // portal window identifier; portals accept this and present unparented.
+    let _handle: OwnedObjectPath = portal
+        .call("PickColor", &("", options))
+        .await
+        .map_err(|error| failed(format!("The desktop portal refused the color pick: {error}")))?;
+
+    let message = responses
+        .next()
+        .await
+        .ok_or_else(|| failed("The desktop portal closed the color pick without an answer."))?;
+    let (response, results): (u32, HashMap<String, OwnedValue>) = message
+        .body()
+        .deserialize()
+        .map_err(|error| failed(format!("The desktop portal sent an unreadable answer: {error}")))?;
+    match response {
+        0 => {
+            let color = results
+                .get("color")
+                .and_then(unit_rgb_from_portal_value)
+                .ok_or_else(|| failed("The desktop portal returned no usable color."))?;
+            Ok(PickColorResponse::Picked {
+                hex: hex_from_unit_rgb(color.0, color.1, color.2),
+            })
+        }
+        1 => Ok(PickColorResponse::Cancelled),
+        other => Err(failed(format!(
+            "The desktop portal ended the color pick without a color (response {other})."
+        ))),
+    }
+}
+
+/// The portal's `color` result: a `(ddd)` structure of unit-interval sRGB.
+#[cfg(target_os = "linux")]
+fn unit_rgb_from_portal_value(value: &zbus::zvariant::OwnedValue) -> Option<(f64, f64, f64)> {
+    use zbus::zvariant::Value;
+    let Value::Structure(structure) = &**value else {
+        return None;
+    };
+    match structure.fields() {
+        [Value::F64(red), Value::F64(green), Value::F64(blue)] => Some((*red, *green, *blue)),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unit_rgb_becomes_clamped_rounded_hex() {
+        assert_eq!(hex_from_unit_rgb(0.2, 0.4, 0.6), "#336699");
+        assert_eq!(hex_from_unit_rgb(0.0, 0.0, 0.0), "#000000");
+        assert_eq!(hex_from_unit_rgb(1.0, 1.0, 1.0), "#ffffff");
+        assert_eq!(hex_from_unit_rgb(-0.5, 1.5, 0.5), "#00ff80");
+    }
+
+    #[test]
+    fn response_shape_matches_the_frontend_contract() {
+        assert_eq!(
+            serde_json::to_value(PickColorResponse::Picked {
+                hex: "#336699".to_string()
+            })
+            .unwrap(),
+            serde_json::json!({ "status": "picked", "hex": "#336699" })
+        );
+        assert_eq!(
+            serde_json::to_value(PickColorResponse::Cancelled).unwrap(),
+            serde_json::json!({ "status": "cancelled" })
+        );
+        assert_eq!(
+            serde_json::to_value(failed("nope")).unwrap(),
+            serde_json::json!({ "kind": "failed", "message": "nope" })
+        );
+    }
+}

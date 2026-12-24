@@ -128,6 +128,7 @@ fn main() {
             "ocsr_engine_uninstall",
             "ocsr_recognize_image",
             "ocsr_recognize_cancel",
+            "pick_screen_color",
             "screen_capture_available",
             "screen_capture_permission_status",
             "request_screen_capture_permission",
