@@ -247,7 +247,12 @@ function DialogWindowContent({ hostId }: { hostId: string }) {
       // change; on failure the dialog stays open and must be usable again.
       setError(undefined);
       void sendDialogMessage(hostId, { ...dialogEnvelope(snapshot), requestId: crypto.randomUUID(), type: "action", data })
-        .catch(e => { cancellationRequested.current = false; setError(String(e)); });
+        .catch(e => {
+          cancellationRequested.current = false;
+          actionPending.current = false;
+          setBusy(false);
+          setError(String(e));
+        });
       return;
     }
     if ((snapshot.dialogKind === "engineInstall" || snapshot.dialogKind === "toolInstall") && data.action === "cancelInstall") {

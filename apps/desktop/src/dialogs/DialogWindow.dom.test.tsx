@@ -463,3 +463,15 @@ it("keeps Export open when the save panel is canceled", async () => {
   expect(button.disabled).toBe(false);
   expect(host.send.mock.calls.filter(([, m]) => m.type === "action" && m.data.action === "cancel")).toHaveLength(0);
 });
+
+it("recovers when the cancel send fails: error shows and Cancel can retry", async () => {
+  const button = (text: string) => [...container.querySelectorAll<HTMLButtonElement>("button")].find(b => b.textContent === text)!;
+  host.send.mockRejectedValueOnce(new Error("Cancel send failed"));
+  await act(async () => button("Cancel").click());
+  expect(container.textContent).toContain("Cancel send failed");
+  const cancels = () => host.send.mock.calls.filter(([, m]) => m.type === "action" && m.data.action === "cancel");
+  expect(cancels()).toHaveLength(1);
+  // Latch reset: a retry actually sends again instead of being swallowed.
+  await act(async () => button("Cancel").click());
+  expect(cancels()).toHaveLength(2);
+});

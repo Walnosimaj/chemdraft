@@ -105,6 +105,10 @@ describe("CustomColorForm eyedropper", () => {
     }
     expect(cancel).not.toHaveBeenCalled();
 
+    // Browsers drop focus to <body> when the focused button disables; jsdom
+    // keeps it, so move it explicitly to pin the restore branch.
+    document.body.tabIndex = -1; document.body.focus();
+    expect(document.activeElement).toBe(document.body);
     await act(async () => reject(new Error("boom")));
     expect(element.querySelector('[role="alert"]')?.textContent).toContain("could not be opened");
     expect(button("Eyedropper").disabled).toBe(false);
@@ -143,6 +147,8 @@ describe("CustomColorForm eyedropper", () => {
     expect(button("Cancel").disabled).toBe(true);
     await act(async () => button("Eyedropper").click());
     expect(pick).not.toHaveBeenCalled();
+    document.body.tabIndex = -1; document.body.focus();
+    expect(document.activeElement).toBe(document.body);
     // Host could not close and reports an error: form is usable again.
     await render({ onCancel: cancel, pickColor: pick, error: "Could not close." });
     expect(button("Eyedropper").disabled).toBe(false);

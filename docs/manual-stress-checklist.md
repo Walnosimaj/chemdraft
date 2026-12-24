@@ -1923,7 +1923,7 @@ whole-molecule cleanup with the existing behavior, and check save/reopen and exp
   Eyedropper button. On Linux with no portal running, the failure is shown in the dialog
   instead of looking like a cancel. On Windows with no webview EyeDropper, no Eyedropper
   button shows. Close the dialog window itself mid-pick (titlebar/menu), reopen, and pick
-  again: no second system picker stacks on the first. On Linux the abandoned portal
+  again: no second system picker stacks on the first. On macOS and Linux the abandoned
   pick stays in flight until it answers or times out, so the reopened dialog reports a
   pick is already in progress instead of picking again. With a pick up in one Custom Color
   dialog, start one in another tab's dialog: it reports a pick is already in progress
