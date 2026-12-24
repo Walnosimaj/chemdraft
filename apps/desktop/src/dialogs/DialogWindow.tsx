@@ -239,10 +239,15 @@ function DialogWindowContent({ hostId }: { hostId: string }) {
       return;
     }
     if (data.action === "cancel" || data.action === "close") {
+      if (cancellationRequested.current) return;
       cancellationRequested.current = true;
       clearTimeout(actionTimer.current);
       pendingRequestId.current = undefined;
-      void sendDialogMessage(hostId, { ...dialogEnvelope(snapshot), requestId: crypto.randomUUID(), type: "action", data }).catch(e => setError(String(e)));
+      // Clear any stale error first so a failed send always surfaces as a
+      // change; on failure the dialog stays open and must be usable again.
+      setError(undefined);
+      void sendDialogMessage(hostId, { ...dialogEnvelope(snapshot), requestId: crypto.randomUUID(), type: "action", data })
+        .catch(e => { cancellationRequested.current = false; setError(String(e)); });
       return;
     }
     if ((snapshot.dialogKind === "engineInstall" || snapshot.dialogKind === "toolInstall") && data.action === "cancelInstall") {

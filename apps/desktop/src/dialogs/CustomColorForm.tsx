@@ -25,10 +25,26 @@ export function CustomColorForm({ initial, onSubmit, onCancel, onClear, onReady,
   // Once cancel is requested the host is closing this dialog; a pick
   // launched in that window would outlive it (native pickers don't abort).
   const [closing, setClosing] = useState(false);
-  const requestCancel = () => { setClosing(true); onCancel(); };
+  const cancelButton = useRef<HTMLButtonElement>(null);
+  const closingRef = useRef(false);
+  const requestCancel = () => {
+    if (closingRef.current) return;
+    closingRef.current = true; setClosing(true); onCancel();
+  };
   // If the host reports an error instead of closing (cancel send failed),
-  // the dialog is staying open: unlatch so Cancel/Eyedropper work again.
-  useEffect(() => { if (error) setClosing(false); }, [error]);
+  // the dialog is staying open: unlatch so Cancel/Eyedropper work again,
+  // and put focus back on Cancel (disabling it dropped focus to <body>).
+  const restoreCancelFocus = useRef(false);
+  useEffect(() => {
+    if (!error || !closingRef.current) return;
+    closingRef.current = false; restoreCancelFocus.current = true; setClosing(false);
+  }, [error]);
+  // After Cancel re-enables (focusing it while disabled is a no-op).
+  useEffect(() => {
+    if (closing || !restoreCancelFocus.current) return;
+    restoreCancelFocus.current = false;
+    if (document.activeElement === document.body) cancelButton.current?.focus();
+  }, [closing]);
   const pickingRef = useRef(false);
   const pickerButton = useRef<HTMLButtonElement>(null);
   const restorePickerFocus = useRef(false);
@@ -129,7 +145,7 @@ export function CustomColorForm({ initial, onSubmit, onCancel, onClear, onReady,
       <p id="custom-color-error" role="status">{error ?? (!parsed.ok ? parsed.message : "")}</p>
     </div><div className="cd-page-size-buttons cd-dialog-fit-footer">
       {initial.color !== null && <button type="button" disabled={busy || picking} onClick={() => { if (submitting.current) return; submitting.current = true; onClear(); }}>Clear</button>}
-      <button type="button" disabled={picking || closing} onClick={requestCancel}>Cancel</button><button type="submit" disabled={!parsed.ok || busy || picking}>OK</button>
+      <button ref={cancelButton} type="button" disabled={picking || closing} onClick={requestCancel}>Cancel</button><button type="submit" disabled={!parsed.ok || busy || picking}>OK</button>
     </div>
   </form>;
 }

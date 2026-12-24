@@ -136,6 +136,7 @@ describe("CustomColorForm eyedropper", () => {
     const cancel = vi.fn();
     const pick = vi.fn(async (): Promise<PickColorOutcome> => ({ status: "picked", hex: "#336699" }));
     await render({ onCancel: cancel, pickColor: pick });
+    button("Cancel").focus();
     await act(async () => button("Cancel").click());
     expect(cancel).toHaveBeenCalledTimes(1);
     expect(button("Eyedropper").disabled).toBe(true);
@@ -146,6 +147,7 @@ describe("CustomColorForm eyedropper", () => {
     await render({ onCancel: cancel, pickColor: pick, error: "Could not close." });
     expect(button("Eyedropper").disabled).toBe(false);
     expect(button("Cancel").disabled).toBe(false);
+    expect(document.activeElement).toBe(button("Cancel"));
   });
 
   it("hides the button when no picker exists on the platform", async () => {
