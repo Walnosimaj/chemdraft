@@ -59,6 +59,11 @@ describe("eyedropper", () => {
     expect(nativeInvoke).toHaveBeenCalledTimes(2);
   });
 
+  it("windows: an explicit null EyeDropper is a failure, not a re-detect", async () => {
+    const outcome = await pickScreenColor({ platform: "windows", eyeDropper: null, nativeAvailable: true });
+    expect(outcome.status).toBe("failed");
+  });
+
   it("availability follows the platform picker", () => {
     class Fake { async open() { return { sRGBHex: "#010203" }; } }
     expect(pickerAvailable({ platform: "windows", eyeDropper: Fake, nativeAvailable: false })).toBe(true);

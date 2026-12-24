@@ -50,8 +50,11 @@ fn hex_from_unit_rgb(red: f64, green: f64, blue: f64) -> String {
 
 #[tauri::command]
 pub(crate) async fn pick_screen_color(
-    #[cfg_attr(not(target_os = "macos"), allow(unused_variables))] app: tauri::AppHandle,
+    app: tauri::AppHandle,
 ) -> Result<PickColorResponse, PickColorError> {
+    // Only the macOS implementation needs the handle (main-thread dispatch).
+    #[cfg(not(target_os = "macos"))]
+    let _ = &app;
     #[cfg(target_os = "macos")]
     {
         pick_macos(app).await
@@ -99,24 +102,16 @@ async fn pick_macos(app: AppHandle) -> Result<PickColorResponse, PickColorError>
             let outcome = match unsafe { color.as_ref() } {
                 // Esc: AppKit calls the handler with nil.
                 None => Ok(PickColorResponse::Cancelled),
-                Some(color) => {
-                    let srgb: Option<objc2::rc::Retained<NSColor>> = unsafe {
-                        objc2::msg_send![color, colorUsingColorSpace: &*NSColorSpace::sRGBColorSpace()]
-                    };
-                    match srgb {
-                        Some(srgb) => {
-                            let red: f64 = unsafe { objc2::msg_send![&*srgb, redComponent] };
-                            let green: f64 = unsafe { objc2::msg_send![&*srgb, greenComponent] };
-                            let blue: f64 = unsafe { objc2::msg_send![&*srgb, blueComponent] };
-                            Ok(PickColorResponse::Picked {
-                                hex: hex_from_unit_rgb(red, green, blue),
-                            })
-                        }
-                        None => Err(failed(
-                            "The picked color could not be converted to sRGB.",
-                        )),
-                    }
-                }
+                Some(color) => match color.colorUsingColorSpace(&NSColorSpace::sRGBColorSpace()) {
+                    Some(srgb) => Ok(PickColorResponse::Picked {
+                        hex: hex_from_unit_rgb(
+                            srgb.redComponent(),
+                            srgb.greenComponent(),
+                            srgb.blueComponent(),
+                        ),
+                    }),
+                    None => Err(failed("The picked color could not be converted to sRGB.")),
+                },
             };
             if let Some(sender) = sender.lock().ok().and_then(|mut slot| slot.take()) {
                 let _ = sender.send(outcome);
@@ -131,10 +126,15 @@ async fn pick_macos(app: AppHandle) -> Result<PickColorResponse, PickColorError>
     .map_err(|error| failed(format!("The system color picker could not start: {error}")))?;
 
     // The handler fires on the main thread, so waiting must not block it.
-    tauri::async_runtime::spawn_blocking(move || receiver.recv())
-        .await
-        .map_err(|error| failed(format!("The system color picker stopped unexpectedly: {error}")))?
-        .map_err(|_| failed("The system color picker closed without an answer."))
+    // The timeout only guards a sampler session that never answers; picking
+    // a color does not take ten minutes, and a stuck wait would leave the
+    // dialog's Eyedropper button disabled for good.
+    tauri::async_runtime::spawn_blocking(move || {
+        receiver.recv_timeout(std::time::Duration::from_secs(600))
+    })
+    .await
+    .map_err(|error| failed(format!("The system color picker stopped unexpectedly: {error}")))?
+    .map_err(|_| failed("The system color picker closed without an answer."))
 }
 
 /// Linux: `org.freedesktop.portal.Screenshot.PickColor`. The portal presents
@@ -193,10 +193,17 @@ async fn pick_linux() -> Result<PickColorResponse, PickColorError> {
     options.insert("handle_token", Value::from(token.as_str()));
     // Empty parent window: ChemDraft's dialog is a utility window without a
     // portal window identifier; portals accept this and present unparented.
-    let _handle: OwnedObjectPath = portal
+    let handle: OwnedObjectPath = portal
         .call("PickColor", &("", options))
         .await
         .map_err(|error| failed(format!("The desktop portal refused the color pick: {error}")))?;
+    // A portal that ignores handle_token answers on a different Request
+    // object than the one subscribed above; waiting would hang the dialog.
+    if handle.as_str() != request_path {
+        return Err(failed(
+            "The desktop portal answered on an unexpected request path.",
+        ));
+    }
 
     let message = responses
         .next()

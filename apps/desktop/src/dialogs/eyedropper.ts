@@ -101,7 +101,8 @@ export function pickerAvailable({ platform, eyeDropper = detectEyeDropper(), nat
 }
 
 export function pickScreenColor(deps: PickerDeps): Promise<PickColorOutcome> {
-  if (deps.platform === "windows") return pickWithWebEyeDropper(deps.eyeDropper ?? detectEyeDropper());
+  // An explicit null means "no web picker"; only an omitted dep detects.
+  if (deps.platform === "windows") return pickWithWebEyeDropper("eyeDropper" in deps ? deps.eyeDropper ?? null : detectEyeDropper());
   if (!(deps.nativeAvailable ?? isTauri())) {
     return Promise.resolve({ status: "failed", message: "The system color picker is only available in the desktop app." });
   }

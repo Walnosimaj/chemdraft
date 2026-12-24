@@ -36,4 +36,27 @@ describe("CustomColorForm eyedropper", () => {
     expect(element.querySelector('[role="alert"]')?.textContent).toContain("could not be opened");
     await act(async () => root.unmount());
   });
+
+  it("locks the form while picking and survives a rejecting picker", async () => {
+    const element = document.createElement("div"); document.body.append(element);
+    const root = createRoot(element);
+    let reject!: (error: Error) => void;
+    const pending = new Promise<PickColorOutcome>((_resolve, rej) => { reject = rej; });
+    await act(async () => root.render(
+      <CustomColorForm initial={{ title: "Color", swatch: 1, slot: 1, color: "#111111" }}
+        platform="linux" pickColor={() => pending}
+        onSubmit={() => {}} onCancel={() => {}} onClear={() => {}} />));
+    const button = (text: string) => [...element.querySelectorAll("button")].find(b => b.textContent === text)!;
+    await act(async () => button("Eyedropper").click());
+    // Mid-pick: mode, value, Cancel and OK are locked so the pick cannot land
+    // in a changed form or outlive its dialog.
+    expect(element.querySelector("select")!.disabled).toBe(true);
+    expect(element.querySelector("input")!.disabled).toBe(true);
+    expect(button("Cancel").disabled).toBe(true);
+    expect(button("OK").disabled).toBe(true);
+    await act(async () => reject(new Error("boom")));
+    expect(element.querySelector('[role="alert"]')?.textContent).toContain("could not be opened");
+    expect(button("Eyedropper").disabled).toBe(false);
+    await act(async () => root.unmount());
+  });
 });
