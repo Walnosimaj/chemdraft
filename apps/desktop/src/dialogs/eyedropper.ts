@@ -64,18 +64,31 @@ export async function pickWithWebEyeDropper(
   ctor: EyeDropperConstructor | null = detectEyeDropper(),
   signal?: AbortSignal,
   timeoutMs = 600_000,
-  onSettled?: () => void,
+  onSettled?: () => void | Promise<void>,
 ): Promise<PickColorOutcome> {
   // onSettled fires on every return path: pickScreenColor releases the
   // host lock from it, so an early return that skipped it would leak the
   // just-acquired lease (reachable when a hung open() outlives its lease
-  // and the same dialog retries into the still-latched flag below).
+  // and the same dialog retries into the still-latched flag below). It is
+  // awaited (bounded) before the outcome resolves, so the form cannot
+  // unlock and re-pick into a lease whose release is still in flight; a
+  // throwing/rejecting onSettled must never skip cleanup or leak.
+  const settle = async (): Promise<void> => {
+    try {
+      await Promise.race([
+        Promise.resolve(onSettled?.()),
+        new Promise<void>(resolve => setTimeout(resolve, 2_000)),
+      ]);
+    } catch {
+      // Release is best-effort; the host lease expiry is the backstop.
+    }
+  };
   if (!ctor) {
-    onSettled?.();
+    await settle();
     return { status: "failed", message: "This system has no color picker ChemDraft can use." };
   }
   if (webPickInFlight) {
-    onSettled?.();
+    await settle();
     return { status: "failed", message: "A system color pick is already in progress." };
   }
   webPickInFlight = true;
@@ -92,7 +105,7 @@ export async function pickWithWebEyeDropper(
     timer = setTimeout(() => {
       timedOut = true;
       abort.abort();
-      resolve({ status: "failed", message: "The system color picker closed without an answer." });
+      resolve({ status: "failed", message: "The system color picker did not answer in time; finish or cancel it before picking again." });
     }, timeoutMs);
   });
   const pick = (async (): Promise<PickColorOutcome> => {
@@ -104,7 +117,7 @@ export async function pickWithWebEyeDropper(
       return pickedOutcome(result?.sRGBHex);
     } catch (error) {
       if (timedOut && !signal?.aborted) {
-        return { status: "failed", message: "The system color picker closed without an answer." };
+        return { status: "failed", message: "The system color picker did not answer in time; finish or cancel it before picking again." };
       }
       if (error instanceof DOMException && error.name === "AbortError") {
         // WebView2 runtime 158 regressed EyeDropper: open() rejects with
@@ -126,13 +139,17 @@ export async function pickWithWebEyeDropper(
       return { status: "failed", message: failureMessage(error) };
     }
   })();
-  void pick.finally(() => {
+  // Cleanup + bounded onSettled run when open() settles, even if the
+  // timeout outcome already resolved (hung picker: flag and lease stay
+  // held until it answers, mirroring the native latch).
+  const settled = pick.then(async outcome => {
     webPickInFlight = false;
-    onSettled?.();
     clearTimeout(timer);
     signal?.removeEventListener("abort", forwardAbort);
+    await settle();
+    return outcome;
   });
-  return Promise.race([pick, timeout]);
+  return Promise.race([settled, timeout]);
 }
 
 export type NativePickInvoke = (command: string, args?: Record<string, unknown>) => Promise<unknown>;
@@ -193,14 +210,20 @@ export async function pickScreenColor(deps: PickerDeps): Promise<PickColorOutcom
     } catch (error) {
       return { status: "failed", message: failureMessage(error) };
     }
-    const release = () => {
-      void run("release_color_pick_lock", { token }).catch(() => undefined);
+    const release = async (): Promise<void> => {
+      // Total: a synchronous throw from the invoke layer must not escape
+      // into the pick's cleanup and leak the lease for its full expiry.
+      try {
+        await run("release_color_pick_lock", { token });
+      } catch {
+        // Best-effort; lease expiry is the backstop.
+      }
     };
     // The dialog may have gone away while the acquire was in flight; do
     // not open a picker for it (a pre-aborted signal should reject, but
     // the picker must not outlive the dialog if it presents anyway).
     if (deps.signal?.aborted) {
-      release();
+      await release();
       return { status: "cancelled" };
     }
     return pickWithWebEyeDropper(ctor, deps.signal, undefined, release);

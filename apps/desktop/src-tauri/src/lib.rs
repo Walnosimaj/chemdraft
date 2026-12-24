@@ -21975,7 +21975,8 @@ mod tests {
             include_str!("../capabilities/download-diagnosis.json"),
             include_str!("../capabilities/external-tools.json"),
             include_str!("../capabilities/plugin-starter.json"),
-            include_str!("../capabilities/color-picker.json")
+            include_str!("../capabilities/color-picker.json"),
+            include_str!("../capabilities/color-picker-lock.json")
         );
 
         let handler_start = lib_source
@@ -22021,6 +22022,24 @@ mod tests {
                 capability.contains(&format!("\"{permission}\"")),
                 "command `{command}` is registered but `{permission}` is not granted in \
                  a window capability, so every invoke is denied and the JS silently swallows it"
+            );
+        }
+        // The color-picker commands are module-qualified, so the parse above
+        // skips them; assert their grants and permission files explicitly or
+        // a renamed grant would keep this test green while the ACL denies
+        // every pick.
+        for (command, permission) in [
+            ("pick_screen_color", "allow-pick-screen-color"),
+            ("acquire_color_pick_lock", "allow-acquire-color-pick-lock"),
+            ("release_color_pick_lock", "allow-release-color-pick-lock"),
+        ] {
+            assert!(
+                permissions_dir.join(format!("{command}.toml")).exists(),
+                "command `{command}` has no generated permission file"
+            );
+            assert!(
+                capability.contains(&format!("\"{permission}\"")),
+                "`{permission}` is not granted in a color-picker capability"
             );
         }
     }

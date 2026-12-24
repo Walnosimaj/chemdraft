@@ -12,25 +12,23 @@ describe("eyedropper", () => {
     await expect(pickWithWebEyeDropper(Fake)).resolves.toEqual({ status: "picked", hex: "#a1b2c3" });
   });
 
-  it("web picker: Esc is a cancellation, not a failure", async () => {
-    // A human Esc lands after the picker presents (>300 ms); see the
-    // near-instant AbortError case below.
-    class Fake {
-      async open(): Promise<{ sRGBHex: string }> {
-        await new Promise(resolve => setTimeout(resolve, 350));
-        throw new DOMException("cancel", "AbortError");
-      }
-    }
-    await expect(pickWithWebEyeDropper(Fake)).resolves.toEqual({ status: "cancelled" });
-  });
-
-  it("web picker: near-instant AbortError is a failure, not a cancellation", async () => {
+  it("web picker: AbortError timing discriminates Esc from instant rejection", async () => {
     // WebView2 runtime 158 rejects open() with AbortError immediately,
-    // before any picker shows; that must not masquerade as an Esc.
+    // before any picker shows; that must not masquerade as an Esc. A human
+    // Esc lands after the picker presents. Mock the monotonic clock so the
+    // 300 ms boundary is pinned exactly, with no real-clock flakiness.
     class Fake { async open(): Promise<{ sRGBHex: string }> { throw new DOMException("cancel", "AbortError"); } }
-    const outcome = await pickWithWebEyeDropper(Fake);
-    expect(outcome.status).toBe("failed");
-    if (outcome.status === "failed") expect(outcome.message).toContain("could not be opened");
+    const now = vi.spyOn(performance, "now");
+    try {
+      now.mockReturnValueOnce(1_000).mockReturnValueOnce(1_299);
+      const instant = await pickWithWebEyeDropper(Fake);
+      expect(instant.status).toBe("failed");
+      if (instant.status === "failed") expect(instant.message).toContain("could not be opened");
+      now.mockReturnValueOnce(2_000).mockReturnValueOnce(2_300);
+      await expect(pickWithWebEyeDropper(Fake)).resolves.toEqual({ status: "cancelled" });
+    } finally {
+      now.mockRestore();
+    }
   });
 
   it("web picker: other errors are failures with a message", async () => {
@@ -46,7 +44,7 @@ describe("eyedropper", () => {
   });
 
   it("native picker: passes picked and cancelled through, normalizing hex", async () => {
-    await expect(pickWithNativePicker(async () => ({ status: "picked", hex: "#336699" })))
+    await expect(pickWithNativePicker(async () => ({ status: "picked", hex: "#336699".toUpperCase() })))
       .resolves.toEqual({ status: "picked", hex: "#336699" });
     await expect(pickWithNativePicker(async () => ({ status: "cancelled" })))
       .resolves.toEqual({ status: "cancelled" });
@@ -186,7 +184,7 @@ describe("eyedropper", () => {
     await expect(pickWithWebEyeDropper(Hanging)).resolves.toEqual(
       { status: "failed", message: "A system color pick is already in progress." });
     await expect(first).resolves.toEqual(
-      { status: "failed", message: "The system color picker closed without an answer." });
+      { status: "failed", message: "The system color picker did not answer in time; finish or cancel it before picking again." });
     // Flag releases once the timed-out pick settles; a later pick works.
     // (The never-settling latch case is covered below.)
     class Fake { async open() { return { sRGBHex: "#010203" }; } }
@@ -205,7 +203,7 @@ describe("eyedropper", () => {
       open() { return new Promise<{ sRGBHex: string }>(resolve => { settle = resolve; }); }
     }
     await expect(pickWithWebEyeDropper(NeverSettles, undefined, 20)).resolves.toEqual(
-      { status: "failed", message: "The system color picker closed without an answer." });
+      { status: "failed", message: "The system color picker did not answer in time; finish or cancel it before picking again." });
     // Still latched: the abandoned picker may still be up.
     class Fake { async open() { return { sRGBHex: "#010203" }; } }
     await expect(pickWithWebEyeDropper(Fake)).resolves.toEqual(
@@ -251,7 +249,7 @@ describe("windows host pick lock", () => {
       await vi.waitFor(() => expect(commands).toEqual(["acquire_color_pick_lock"]));
       await vi.advanceTimersByTimeAsync(600_000);
       await expect(pending).resolves.toEqual(
-        { status: "failed", message: "The system color picker closed without an answer." });
+        { status: "failed", message: "The system color picker did not answer in time; finish or cancel it before picking again." });
       // Outcome resolved but picker may still be up: lock still held.
       expect(commands).toEqual(["acquire_color_pick_lock"]);
       settle({ sRGBHex: "#aabbcc" });
@@ -307,4 +305,38 @@ describe("windows host pick lock", () => {
     expect(opened).toBe(false);
     expect(commands).toEqual(["acquire_color_pick_lock", "release_color_pick_lock"]);
   });
+  it("the outcome waits for the lock release to land", async () => {
+    // Form unlocks on the outcome; if release were still in flight, an
+    // immediate re-pick would hit our own lease and fail spuriously.
+    class Fake { async open() { return { sRGBHex: "#010203" }; } }
+    let landRelease!: () => void;
+    const commands: string[] = [];
+    const nativeInvoke = vi.fn((command: string) => {
+      commands.push(command);
+      return command === "release_color_pick_lock"
+        ? new Promise<void>(resolve => { landRelease = resolve; })
+        : Promise.resolve();
+    });
+    let resolved = false;
+    const pending = pickScreenColor({ platform: "windows", nativeAvailable: true, nativeInvoke, eyeDropper: Fake })
+      .then(outcome => { resolved = true; return outcome; });
+    await vi.waitFor(() => expect(commands).toEqual(["acquire_color_pick_lock", "release_color_pick_lock"]));
+    expect(resolved).toBe(false);
+    landRelease();
+    await expect(pending).resolves.toEqual({ status: "picked", hex: "#010203" });
+  });
+
+  it("a synchronously throwing release cannot leak or break the pick", async () => {
+    class Fake { async open() { return { sRGBHex: "#010203" }; } }
+    const nativeInvoke = vi.fn((command: string): Promise<void> => {
+      if (command === "release_color_pick_lock") throw new Error("ipc boom");
+      return Promise.resolve();
+    });
+    await expect(pickScreenColor({ platform: "windows", nativeAvailable: true, nativeInvoke, eyeDropper: Fake }))
+      .resolves.toEqual({ status: "picked", hex: "#010203" });
+    // Same-realm flag cleared despite the throw: a later pick works.
+    await expect(pickScreenColor({ platform: "windows", nativeAvailable: true, nativeInvoke, eyeDropper: Fake }))
+      .resolves.toEqual({ status: "picked", hex: "#010203" });
+  });
+
 });

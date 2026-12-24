@@ -101,19 +101,23 @@ export function CustomColorForm({ initial, onSubmit, onCancel, onClear, onReady,
     }} onSubmit={event => { event.preventDefault(); if (!parsed.ok || busy || picking || pickingRef.current || closing || closingRef.current || submitting.current || composing.current) return; submitting.current = true; onSubmit(parsed.hex); }}>
     <div className="cd-dialog-fit-body"><h2>Custom Color {initial.swatch}, Slot {initial.slot}</h2>
       <label>Color mode<select className="native-dialog-panel-select" autoFocus value={mode} disabled={busy || picking || closing} onChange={event => {
+        // Same-task dispatch can reach here before disabled flushes; a mode
+        // change mid-pick would strand the picked values under wrong labels.
+        if (pickingRef.current || closingRef.current || busy) return;
         if (!parsed.ok) return;
         const next = event.target.value as Mode; setMode(next); setValues(valuesFor(next, parsed.hex));
         setPickNotice(null); setPickError(null);
       }}>{(["Hex", "RGB", "CMYK"] as const).map(value => <option key={value}>{value}</option>)}</select></label>
       <div className="cd-page-size-fields">{labels.map((label, index) => <label key={label}>{label}<input type="text" inputMode={mode === "Hex" ? "text" : "decimal"}
         value={values[index]} disabled={busy || picking || closing} aria-invalid={!parsed.ok} aria-describedby="custom-color-error" onChange={event => {
+          if (pickingRef.current || closingRef.current || busy) return;
           setValues(current => current.map((value, i) => i === index ? event.target.value : value));
           setPickNotice(null); setPickError(null);
         }} /></label>)}</div>
       <div className="custom-color-preview" role="img" aria-label={`Color preview: ${parsed.ok ? parsed.hex : "invalid color"}`}
         style={{ backgroundColor: parsed.ok ? parsed.hex : "transparent" }} />
       {showPicker && <button ref={pickerButton} type="button" disabled={busy || picking || closing} aria-busy={picking} onClick={() => {
-        if (pickingRef.current || closing || closingRef.current || submitting.current) return;
+        if (busy || pickingRef.current || closing || closingRef.current || submitting.current) return;
         pickingRef.current = true; setPicking(true); setPickError(null); setPickNotice("Picking a color…");
         const modeAtPick = mode;
         const abort = new AbortController();
@@ -146,7 +150,7 @@ export function CustomColorForm({ initial, onSubmit, onCancel, onClear, onReady,
       {mode === "CMYK" && <p>{CMYK_APPROXIMATION_NOTE}</p>}
       <p id="custom-color-error" role="status">{error ?? (!parsed.ok ? parsed.message : "")}</p>
     </div><div className="cd-page-size-buttons cd-dialog-fit-footer">
-      {initial.color !== null && <button type="button" disabled={busy || picking || closing} onClick={() => { if (submitting.current || pickingRef.current || closing || closingRef.current) return; submitting.current = true; onClear(); }}>Clear</button>}
+      {initial.color !== null && <button type="button" disabled={busy || picking || closing} onClick={() => { if (busy || submitting.current || pickingRef.current || closing || closingRef.current) return; submitting.current = true; onClear(); }}>Clear</button>}
       <button ref={cancelButton} type="button" disabled={picking || closing} onClick={requestCancel}>Cancel</button><button type="submit" disabled={!parsed.ok || busy || picking || closing}>OK</button>
     </div>
   </form>;

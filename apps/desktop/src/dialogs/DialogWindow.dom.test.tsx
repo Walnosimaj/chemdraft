@@ -513,6 +513,23 @@ it("replays receipts that arrive during a failing cancel send, keeping the cance
   expect(button("Apply").disabled).toBe(false);
 });
 
+it("replays a queued terminal receipt even after a newer snapshot revision", async () => {
+  const button = (text: string) => [...container.querySelectorAll<HTMLButtonElement>("button")].find(b => b.textContent === text)!;
+  await act(async () => button("Apply").click());
+  const apply = host.send.mock.calls.at(-1)![1] as DialogMessage;
+  let rejectCancel!: (e: Error) => void;
+  host.send.mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectCancel = reject; }));
+  await act(async () => button("Cancel").click());
+  // Terminal receipt queued during the cancel flight, then the owner
+  // publishes revision 2 before the cancel send fails. Replay must not
+  // re-validate the receipt against revision 2 and drop it (busy stranded).
+  await act(async () => host.receive!({ ...snapshot, type: "result", requestId: apply.requestId, data: { status: "error", error: "Apply failed" } }));
+  await act(async () => host.receive!({ ...snapshot, snapshotRevision: 2, data: { ...snapshot.data, width: 9 } }));
+  await act(async () => rejectCancel(new Error("Cancel send failed")));
+  expect(container.textContent).toContain("Apply failed");
+  expect(button("Apply").disabled).toBe(false);
+});
+
 it("releases busy when both the interrupted action send and the cancel send fail", async () => {
   const button = (text: string) => [...container.querySelectorAll<HTMLButtonElement>("button")].find(b => b.textContent === text)!;
   let rejectApply!: (e: Error) => void;

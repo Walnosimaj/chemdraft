@@ -77,7 +77,10 @@ struct PickInFlight {
 
 impl PickInFlight {
     fn acquire(owner: String) -> Option<Self> {
-        let mut slot = PICK_LOCK.lock().ok()?;
+        // Recover a poisoned mutex: the slot is a plain Option<lease>, sound
+        // after any panic, and treating poison as "busy" would disable
+        // picking until restart — what the lease exists to prevent.
+        let mut slot = PICK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(lease) = slot.as_ref() {
             if lease.acquired.elapsed() < PICK_LEASE {
                 return None;
@@ -100,10 +103,9 @@ impl Drop for PickInFlight {
 /// Release only the caller's own lease: a stale holder must not free a
 /// newer pick that stole its expired lease.
 fn release_pick_lock(owner: &str) {
-    if let Ok(mut slot) = PICK_LOCK.lock() {
-        if slot.as_ref().is_some_and(|lease| lease.owner == owner) {
-            *slot = None;
-        }
+    let mut slot = PICK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if slot.as_ref().is_some_and(|lease| lease.owner == owner) {
+        *slot = None;
     }
 }
 
@@ -279,7 +281,16 @@ async fn pick_macos(
             "The system color picker stopped unexpectedly: {error}"
         ))
     })?
-    .map_err(|_| failed("The system color picker closed without an answer."))?
+    .map_err(|error| match error {
+        // Timeout is not a close: the sampler may still be on screen holding
+        // the pick lock, so say so instead of claiming it closed.
+        std::sync::mpsc::RecvTimeoutError::Timeout => failed(
+            "The system color picker did not answer in time; finish or cancel it before picking again.",
+        ),
+        std::sync::mpsc::RecvTimeoutError::Disconnected => {
+            failed("The system color picker closed without an answer.")
+        }
+    })?
 }
 
 /// Linux: `org.freedesktop.portal.Screenshot.PickColor`. The portal presents
@@ -404,7 +415,9 @@ async fn pick_linux(in_flight: PickInFlight) -> Result<PickColorResponse, PickCo
         }
         Err(_) => {
             supervise_portal_cleanup(connection, request_path, Some(responses), in_flight, false);
-            return Err(failed("The system color picker closed without an answer."));
+            return Err(failed(
+                "The system color picker did not answer in time; it is being closed before another pick can start.",
+            ));
         }
     };
     let (response, results): (u32, HashMap<String, OwnedValue>) =
@@ -475,12 +488,14 @@ async fn close_portal_request(connection: &zbus::Connection, path: &str) -> Port
         Ok(Ok(())) => PortalClose::Closed,
         Ok(Err(error)) => {
             // A request that no longer exists has already ended; only
-            // other errors leave the interaction possibly live.
+            // other errors leave the interaction possibly live. Match the
+            // missing-object errors specifically: a bare UnknownMethod /
+            // UnknownInterface can also mean a live, nonconforming Request
+            // object without Close, which must stay supervised. (GDBus
+            // reports a missing object as UnknownMethod with the
+            // "Object does not exist at path" detail.)
             let text = error.to_string();
-            if text.contains("UnknownObject")
-                || text.contains("UnknownInterface")
-                || text.contains("UnknownMethod")
-            {
+            if text.contains("UnknownObject") || text.contains("Object does not exist at path") {
                 PortalClose::Gone
             } else {
                 PortalClose::Failed

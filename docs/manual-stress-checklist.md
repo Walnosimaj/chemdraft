@@ -1920,7 +1920,10 @@ whole-molecule cleanup with the existing behavior, and check save/reopen and exp
   straight in the form in the current mode, with no confirmation step; OK then commits
   the picked color and Cancel discards it.
   While the picker is up the whole form is locked ("Picking…", mode select, inputs,
-  Clear/Cancel/OK disabled) and Cmd/Ctrl+W does not close the dialog. Choose Eyedropper again and
+  Clear/Cancel/OK disabled) and Cmd/Ctrl+W reaching the webview does not close the
+  dialog (verify per platform whether the native menu accelerator bypasses the
+  webview guard; the titlebar/menu close below is the intentional abandonment
+  path, not a failure of this check). Choose Eyedropper again and
   press Esc (each platform): the form is unchanged and still open, with focus back on the
   Eyedropper button (on Windows a sub-300 ms Esc may instead show "could not be opened"
   — the instant-AbortError discrimination — with the form still unchanged). On Linux with no portal running, the failure is shown in the dialog
@@ -1928,8 +1931,10 @@ whole-molecule cleanup with the existing behavior, and check save/reopen and exp
   cancellation; wlroots/Sway (xdg-desktop-portal-wlr) surfaces Esc as portal response 2,
   which shows the neutral "The color pick ended without a color." with the form unchanged
   (indistinguishable from a real failure, so it is never reported as a cancel); KDE
-  reports cancelled for any failed KWin reply. Verify the Esc wording on GNOME, KDE, and
-  a wlroots compositor. On Windows, a webview runtime whose EyeDropper rejects instantly
+  reports cancelled for any failed KWin reply. These two are protocol-level
+  exceptions to "failures distinct from cancellations" and need explicit
+  maintainer sign-off before merge, not silent acceptance. Verify the Esc
+  wording on GNOME, KDE, and a wlroots compositor. On Windows, a webview runtime whose EyeDropper rejects instantly
   (WebView2 158) shows "could not be opened" as a failure, not a cancel; verify on the
   current runtime. On Windows with no webview EyeDropper, no Eyedropper
   button shows. Close the dialog window itself mid-pick (titlebar/menu), reopen, and pick
@@ -1950,10 +1955,13 @@ whole-molecule cleanup with the existing behavior, and check save/reopen and exp
   itself fails, the error shows in the dialog and Cancel works again (retry closes);
   Eyedropper re-enables once any action the cancel interrupted has settled. With a pick
   up in one Custom Color dialog, start one in another tab's dialog: it reports a pick is already in progress
-  instead of stacking. Force a picker failure on macOS and Windows too (not just Linux):
+  instead of stacking (with a modal system picker up this may only be reachable
+  via the abandoned/hung/timed-out picker routes above — use those). Force a
+  picker failure on macOS and Windows too (not just Linux):
   each shows its message in the dialog, distinct from an Esc cancel. (Fault-injection
   items above — portal-close failure, Cancel/Close send failure, forced picker failure,
-  600 s timeouts — need a shortened-timeout/fault-injected build or a stopped portal;
+  600 s timeouts, the 900 s lease-stacking exception, and the portal handle-token
+  fallback — need a shortened-timeout/fault-injected build or a stopped portal;
   they are not reachable from the stock UI.) Also spot-check the shared cancel paths
   this slice touched: Skip tour during a pending tour command, Cancel during a pending
   export, and Cancel during a pending page-size apply — a successful cancel closes the

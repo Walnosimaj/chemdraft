@@ -167,7 +167,12 @@ describe("CustomColorForm eyedropper", () => {
     let settle!: (outcome: PickColorOutcome) => void;
     const pick = vi.fn(() => new Promise<PickColorOutcome>(resolve => { settle = resolve; }));
     await render({ pickColor: pick });
-    await act(async () => { button("Eyedropper").click(); button("Eyedropper").click(); });
+    // dispatchEvent, not click(): click() on a disabled button is a no-op
+    // and would never exercise the same-task ref guard.
+    await act(async () => {
+      button("Eyedropper").dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      button("Eyedropper").dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
     expect(pick).toHaveBeenCalledTimes(1);
     await act(async () => settle({ status: "cancelled" }));
     expect(button("Eyedropper").disabled).toBe(false);
@@ -187,7 +192,7 @@ describe("CustomColorForm eyedropper", () => {
     expect(button("Clear").disabled).toBe(true);
     expect(element.querySelector("select")!.disabled).toBe(true);
     expect(element.querySelector("input")!.disabled).toBe(true);
-    await act(async () => button("Eyedropper").click());
+    await act(async () => button("Eyedropper").dispatchEvent(new MouseEvent("click", { bubbles: true })));
     expect(pick).not.toHaveBeenCalled();
     document.body.tabIndex = -1; document.body.focus();
     expect(document.activeElement).toBe(document.body);
