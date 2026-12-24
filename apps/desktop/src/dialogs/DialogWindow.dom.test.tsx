@@ -602,3 +602,43 @@ it("acceptance deadline during a cancel flight does not mask the cancel failure"
   await act(async () => rejectCancel(new Error("Cancel send failed")));
   expect(container.textContent).toContain("Cancel send failed");
 });
+
+it("blank error receipt replay does not suppress the cancel failure", async () => {
+  const button = (text: string) => [...container.querySelectorAll<HTMLButtonElement>("button")].find(b => b.textContent === text)!;
+  await act(async () => button("Apply").click());
+  const apply = host.send.mock.calls.at(-1)![1] as DialogMessage;
+  let rejectCancel!: (e: Error) => void;
+  host.send.mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectCancel = reject; }));
+  await act(async () => button("Cancel").click());
+  await act(async () => host.receive!({ ...snapshot, type: "result", requestId: apply.requestId, data: { status: "error", error: "" } }));
+  await act(async () => rejectCancel(new Error("Cancel send failed")));
+  expect(container.textContent).toContain("Cancel send failed");
+  expect(button("Apply").disabled).toBe(false);
+});
+
+it("deadline fired during cancel flight re-arms after cancel failure", async () => {
+  const button = (text: string) => [...container.querySelectorAll<HTMLButtonElement>("button")].find(b => b.textContent === text)!;
+  await act(async () => button("Apply").click());
+  let rejectCancel!: (e: Error) => void;
+  host.send.mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectCancel = reject; }));
+  await act(async () => button("Cancel").click());
+  await act(async () => { vi.advanceTimersByTime(11000); });
+  await act(async () => rejectCancel(new Error("Cancel send failed")));
+  expect(container.textContent).toContain("Cancel send failed");
+  await act(async () => { vi.advanceTimersByTime(11000); });
+  expect(container.textContent).toContain("did not acknowledge");
+});
+
+it("guided tour: unacknowledged Skip surfaces deadline error and can retry", async () => {
+  act(() => root.unmount()); root = createRoot(container);
+  await act(async () => root.render(createElement(DialogWindow, { hostId: "tour-host" })));
+  const tourSnapshot: Extract<DialogMessage, { type: "snapshot" }> = { ...snapshot, dialogKind: "guidedTour", sessionId: "tour3", data: { title: "Tour", scheme: "chemdraw", automatic: false } };
+  await act(async () => { host.receive!(tourSnapshot); await import("../tour/TourForm"); });
+  const button = (text: string) => [...container.querySelectorAll<HTMLButtonElement>("button")].find(b => b.textContent === text)!;
+  await act(async () => button("Skip tour").click());
+  await act(async () => { vi.advanceTimersByTime(11000); });
+  expect(container.textContent).toContain("did not acknowledge");
+  await act(async () => button("Skip tour").click());
+  const cancels = host.send.mock.calls.filter(([, m]) => m.type === "action" && m.data.action === "cancel");
+  expect(cancels).toHaveLength(2);
+});

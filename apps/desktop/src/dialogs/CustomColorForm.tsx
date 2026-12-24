@@ -96,15 +96,15 @@ export function CustomColorForm({ initial, onSubmit, onCancel, onClear, onReady,
       const modifier = platform === "macos" ? event.metaKey : event.ctrlKey;
       if (event.key === "Escape" || modifier && event.key.toLowerCase() === "w") { event.preventDefault(); event.stopPropagation(); requestCancel(); }
       if (event.key === "F5" || modifier && event.key.toLowerCase() === "r") event.preventDefault();
-    }} onSubmit={event => { event.preventDefault(); if (!parsed.ok || busy || picking || submitting.current || composing.current) return; submitting.current = true; onSubmit(parsed.hex); }}>
+    }} onSubmit={event => { event.preventDefault(); if (!parsed.ok || busy || picking || closing || submitting.current || composing.current) return; submitting.current = true; onSubmit(parsed.hex); }}>
     <div className="cd-dialog-fit-body"><h2>Custom Color {initial.swatch}, Slot {initial.slot}</h2>
-      <label>Color mode<select className="native-dialog-panel-select" autoFocus value={mode} disabled={busy || picking} onChange={event => {
+      <label>Color mode<select className="native-dialog-panel-select" autoFocus value={mode} disabled={busy || picking || closing} onChange={event => {
         if (!parsed.ok) return;
         const next = event.target.value as Mode; setMode(next); setValues(valuesFor(next, parsed.hex));
         setPickNotice(null); setPickError(null);
       }}>{(["Hex", "RGB", "CMYK"] as const).map(value => <option key={value}>{value}</option>)}</select></label>
       <div className="cd-page-size-fields">{labels.map((label, index) => <label key={label}>{label}<input type="text" inputMode={mode === "Hex" ? "text" : "decimal"}
-        value={values[index]} disabled={busy || picking} aria-invalid={!parsed.ok} aria-describedby="custom-color-error" onChange={event => {
+        value={values[index]} disabled={busy || picking || closing} aria-invalid={!parsed.ok} aria-describedby="custom-color-error" onChange={event => {
           setValues(current => current.map((value, i) => i === index ? event.target.value : value));
           setPickNotice(null); setPickError(null);
         }} /></label>)}</div>
@@ -144,8 +144,8 @@ export function CustomColorForm({ initial, onSubmit, onCancel, onClear, onReady,
       {mode === "CMYK" && <p>{CMYK_APPROXIMATION_NOTE}</p>}
       <p id="custom-color-error" role="status">{error ?? (!parsed.ok ? parsed.message : "")}</p>
     </div><div className="cd-page-size-buttons cd-dialog-fit-footer">
-      {initial.color !== null && <button type="button" disabled={busy || picking} onClick={() => { if (submitting.current) return; submitting.current = true; onClear(); }}>Clear</button>}
-      <button ref={cancelButton} type="button" disabled={picking || closing} onClick={requestCancel}>Cancel</button><button type="submit" disabled={!parsed.ok || busy || picking}>OK</button>
+      {initial.color !== null && <button type="button" disabled={busy || picking || closing} onClick={() => { if (submitting.current || closing) return; submitting.current = true; onClear(); }}>Clear</button>}
+      <button ref={cancelButton} type="button" disabled={picking || closing} onClick={requestCancel}>Cancel</button><button type="submit" disabled={!parsed.ok || busy || picking || closing}>OK</button>
     </div>
   </form>;
 }

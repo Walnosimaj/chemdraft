@@ -67,6 +67,7 @@ function DialogWindowContent({ hostId }: { hostId: string }) {
   const interruptedReceipts = useRef<DialogMessage[]>([]);
   const cancellationRequestId = useRef<string | undefined>(undefined);
   const interruptedSendFailed = useRef(false);
+  const deadlineFiredDuringCancel = useRef(false);
   const messageHandler = useRef<((message: DialogMessage) => void) | undefined>(undefined);
   const failCancellationRef = useRef<((e: unknown, interrupted: boolean) => void) | undefined>(undefined);
   const readySession = useRef<string | undefined>(undefined);
@@ -81,11 +82,22 @@ function DialogWindowContent({ hostId }: { hostId: string }) {
     clearTimeout(actionTimer.current);
     actionTimer.current = setTimeout(() => {
       // Missing acceptance must never retry a mutation automatically. Cancel remains available.
-      // While a cancel send is in flight, surfacing this would unlatch the
-      // form's closing state mid-cancel; the cancel outcome decides instead.
-      if (!cancellationRequested.current) {
-        setError("The drawing did not acknowledge this action. Close this window to continue; the action was not retried.");
+      if (cancellationRequested.current && pendingRequestId.current !== cancellationRequestId.current) {
+        // Interrupted action's deadline during a cancel flight: surfacing it
+        // would unlatch the form's closing state mid-cancel. Remember it;
+        // failCancellation re-arms the deadline if the dialog stays open.
+        deadlineFiredDuringCancel.current = true;
+        return;
       }
+      if (cancellationRequested.current) {
+        // The cancel itself was never acknowledged (guided-tour Skip):
+        // release the latch so Skip can retry instead of swallowing clicks.
+        cancellationRequested.current = false;
+        cancellationRequestId.current = undefined;
+        actionPending.current = false;
+        setBusy(false);
+      }
+      setError("The drawing did not acknowledge this action. Close this window to continue; the action was not retried.");
     }, 10000);
   };
   useEffect(() => {
@@ -250,7 +262,14 @@ function DialogWindowContent({ hostId }: { hostId: string }) {
       setBusy(false);
     }
     interruptedSendFailed.current = false;
-    setError(prev => prev ?? String(e));
+    if (deadlineFiredDuringCancel.current) {
+      deadlineFiredDuringCancel.current = false;
+      // The interrupted action is still unacknowledged; give it a fresh
+      // deadline rather than leaving it pending with no feedback.
+      if (actionPending.current) startAcceptanceDeadline();
+    }
+    const message = String(e).trim() ? String(e) : "Cancel failed";
+    setError(prev => prev?.trim() ? prev : message);
   };
   failCancellationRef.current = failCancellation;
   const sendAction = (data: Extract<DialogMessage, { type: "action" }>["data"]) => {

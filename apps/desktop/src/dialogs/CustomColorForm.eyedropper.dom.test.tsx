@@ -181,6 +181,10 @@ describe("CustomColorForm eyedropper", () => {
     expect(cancel).toHaveBeenCalledTimes(1);
     expect(button("Eyedropper").disabled).toBe(true);
     expect(button("Cancel").disabled).toBe(true);
+    // Closing locks the whole form, not just Cancel/Eyedropper.
+    expect(button("OK").disabled).toBe(true);
+    expect(element.querySelector("select")!.disabled).toBe(true);
+    expect(element.querySelector("input")!.disabled).toBe(true);
     await act(async () => button("Eyedropper").click());
     expect(pick).not.toHaveBeenCalled();
     document.body.tabIndex = -1; document.body.focus();
