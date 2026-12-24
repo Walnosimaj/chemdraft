@@ -1883,6 +1883,7 @@ textarea:focus-visible,
 .custom-color-slot[aria-disabled="true"] { opacity: 0.55; cursor: default; }
 .custom-color-preview { width: 64px; height: 40px; margin-top: 12px; border: 1px solid var(--cd-border-control); }
 .cd-custom-color-form select { margin-left: 8px; }
+
 .toolbar-color-picker {
   position: relative;
   display: flex;

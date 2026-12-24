@@ -1,62 +1,126 @@
 // @vitest-environment jsdom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
-import { describe, expect, it, vi } from "vitest";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CustomColorForm } from "./CustomColorForm";
 import type { PickColorOutcome } from "./eyedropper";
 
+(globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
 describe("CustomColorForm eyedropper", () => {
+  let element: HTMLDivElement;
+  let root: Root;
+  beforeEach(() => {
+    element = document.createElement("div");
+    document.body.append(element);
+    root = createRoot(element);
+  });
+  afterEach(async () => {
+    await act(async () => root.unmount());
+    element.remove();
+  });
+  const button = (text: string) => [...element.querySelectorAll("button")].find(b => b.textContent === text)!;
+  const inputs = () => [...element.querySelectorAll<HTMLInputElement>("input")].map(input => input.value);
+  const render = (props: Partial<Parameters<typeof CustomColorForm>[0]> = {}) => act(async () => root.render(
+    <CustomColorForm initial={{ title: "Color", swatch: 1, slot: 1, color: "#111111" }}
+      platform="macos" pickColor={async () => ({ status: "picked", hex: "#336699" })}
+      onSubmit={() => {}} onCancel={() => {}} onClear={() => {}} {...props} />));
+
   it("applies a pick straight into the form; Esc leaves it unchanged; failures show", async () => {
-    const element = document.createElement("div"); document.body.append(element);
-    const root = createRoot(element);
     const submit = vi.fn();
     let outcome: PickColorOutcome = { status: "picked", hex: "#336699" };
-    const render = () => act(async () => root.render(
-      <CustomColorForm initial={{ title: "Color", swatch: 1, slot: 1, color: "#111111" }}
-        platform="macos" pickColor={async () => outcome}
-        onSubmit={submit} onCancel={() => {}} onClear={() => {}} />));
-    const button = (text: string) => [...element.querySelectorAll("button")].find(b => b.textContent === text)!;
-    const hexInput = () => element.querySelector<HTMLInputElement>("input")!.value;
+    await render({ onSubmit: submit, pickColor: async () => outcome });
 
-    await render();
     await act(async () => button("Eyedropper").click());
     // No "Use this color" step: the pick is already in the form.
-    expect(hexInput()).toBe("#336699");
+    expect(inputs()).toEqual(["#336699"]);
     expect([...element.querySelectorAll("button")].some(b => b.textContent === "Use this color")).toBe(false);
     expect(submit).not.toHaveBeenCalled();
+    expect(element.querySelector('[role="status"]')?.textContent).toContain("Picked #336699");
+    // Focus returns to the Eyedropper button, not <body>.
+    expect(document.activeElement).toBe(button("Eyedropper"));
 
     outcome = { status: "cancelled" };
     await act(async () => button("Eyedropper").click());
-    expect(hexInput()).toBe("#336699");
+    expect(inputs()).toEqual(["#336699"]);
     expect(element.querySelector('[role="alert"]')).toBeNull();
 
     outcome = { status: "failed", message: "The system color picker could not be opened." };
     await act(async () => button("Eyedropper").click());
-    expect(hexInput()).toBe("#336699");
+    expect(inputs()).toEqual(["#336699"]);
     expect(element.querySelector('[role="alert"]')?.textContent).toContain("could not be opened");
-    await act(async () => root.unmount());
+
+    // OK after a pick submits the picked color.
+    await act(async () => button("OK").click());
+    expect(submit).toHaveBeenCalledWith("#336699");
   });
 
-  it("locks the form while picking and survives a rejecting picker", async () => {
-    const element = document.createElement("div"); document.body.append(element);
-    const root = createRoot(element);
+  it("applies a pick in the current RGB and CMYK modes", async () => {
+    await render();
+    const select = element.querySelector("select")!;
+    const setMode = (mode: string) => act(async () => {
+      select.value = mode;
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await setMode("RGB");
+    await act(async () => button("Eyedropper").click());
+    expect(inputs()).toEqual(["51", "102", "153"]);
+    await setMode("CMYK");
+    await act(async () => button("Eyedropper").click());
+    expect(inputs()).toEqual(["66.7", "33.3", "0", "40"]);
+  });
+
+  it("locks the form while picking, swallows Esc/Cmd+W, and survives a rejecting picker", async () => {
+    const cancel = vi.fn();
     let reject!: (error: Error) => void;
     const pending = new Promise<PickColorOutcome>((_resolve, rej) => { reject = rej; });
-    await act(async () => root.render(
-      <CustomColorForm initial={{ title: "Color", swatch: 1, slot: 1, color: "#111111" }}
-        platform="linux" pickColor={() => pending}
-        onSubmit={() => {}} onCancel={() => {}} onClear={() => {}} />));
-    const button = (text: string) => [...element.querySelectorAll("button")].find(b => b.textContent === text)!;
+    await render({ platform: "linux", onCancel: cancel, pickColor: () => pending });
+
     await act(async () => button("Eyedropper").click());
-    // Mid-pick: mode, value, Cancel and OK are locked so the pick cannot land
-    // in a changed form or outlive its dialog.
+    // Mid-pick: everything is locked so the pick cannot land in a changed
+    // form or outlive its dialog.
     expect(element.querySelector("select")!.disabled).toBe(true);
     expect(element.querySelector("input")!.disabled).toBe(true);
-    expect(button("Cancel").disabled).toBe(true);
-    expect(button("OK").disabled).toBe(true);
+    for (const text of ["Clear", "Cancel", "OK"]) expect(button(text).disabled).toBe(true);
+    expect(button("Picking…").disabled).toBe(true);
+    expect(button("Picking…").getAttribute("aria-busy")).toBe("true");
+    expect(element.querySelector("form")!.getAttribute("aria-busy")).toBe("true");
+    // Focus fell to <body> when the controls disabled; the guard must still
+    // intercept close keys there, not just inside the form.
+    for (const init of [{ key: "Escape" }, { key: "w", ctrlKey: true }]) {
+      const event = new KeyboardEvent("keydown", { ...init, bubbles: true, cancelable: true });
+      await act(async () => { document.body.dispatchEvent(event); });
+      expect(event.defaultPrevented).toBe(true);
+    }
+    expect(cancel).not.toHaveBeenCalled();
+
     await act(async () => reject(new Error("boom")));
     expect(element.querySelector('[role="alert"]')?.textContent).toContain("could not be opened");
     expect(button("Eyedropper").disabled).toBe(false);
-    await act(async () => root.unmount());
+    expect(button("Cancel").disabled).toBe(false);
+    expect(document.activeElement).toBe(button("Eyedropper"));
+  });
+
+  it("survives a synchronously throwing picker and a double-click", async () => {
+    await render({ pickColor: () => { throw new Error("sync boom"); } });
+    await act(async () => button("Eyedropper").click());
+    expect(element.querySelector('[role="alert"]')?.textContent).toContain("could not be opened");
+    expect(button("Eyedropper").disabled).toBe(false);
+
+    const pick = vi.fn(() => new Promise<PickColorOutcome>(resolve =>
+      setTimeout(() => resolve({ status: "cancelled" }), 0)));
+    await render({ pickColor: pick });
+    await act(async () => { button("Eyedropper").click(); button("Eyedropper").click(); });
+    expect(pick).toHaveBeenCalledTimes(1);
+  });
+
+  it("hides the button when no picker exists on the platform", async () => {
+    // No injected pickColor: Windows without a web EyeDropper (jsdom has
+    // none) and macOS outside Tauri both get no button, form unchanged.
+    await render({ platform: "windows", pickColor: undefined });
+    expect([...element.querySelectorAll("button")].some(b => b.textContent === "Eyedropper")).toBe(false);
+    await render({ platform: "macos", pickColor: undefined });
+    expect([...element.querySelectorAll("button")].some(b => b.textContent === "Eyedropper")).toBe(false);
+    expect(inputs()).toEqual(["#111111"]);
   });
 });

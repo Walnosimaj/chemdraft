@@ -1,5 +1,6 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { parseHexColorInput } from "../customColorSwatches";
+import type { DialogPlatform } from "./dialogProtocol";
 
 /**
  * Screen color picking, one system picker per platform (maintainer direction,
@@ -17,7 +18,8 @@ export type PickColorOutcome =
   | { status: "cancelled" }
   | { status: "failed"; message: string };
 
-export type PickerPlatform = "macos" | "windows" | "linux";
+/** Same platform union the dialog host detects; one definition, no drift. */
+export type PickerPlatform = DialogPlatform;
 
 /** Minimal shape of the web EyeDropper API (Chromium/WebView2 only today). */
 export interface EyeDropperLike {
@@ -53,12 +55,13 @@ function failureMessage(error: unknown): string {
 /** Windows path: the web EyeDropper. Esc rejects with AbortError. */
 export async function pickWithWebEyeDropper(
   ctor: EyeDropperConstructor | null = detectEyeDropper(),
+  signal?: AbortSignal,
 ): Promise<PickColorOutcome> {
   if (!ctor) {
     return { status: "failed", message: "This system has no color picker ChemDraft can use." };
   }
   try {
-    const result = await new ctor().open();
+    const result = await new ctor().open(signal ? { signal } : undefined);
     return pickedOutcome(result?.sRGBHex);
   } catch (error) {
     if (error instanceof DOMException && error.name === "AbortError") return { status: "cancelled" };
@@ -93,6 +96,8 @@ export interface PickerDeps {
   /** Whether the native command is reachable (running inside Tauri). */
   nativeAvailable?: boolean;
   nativeInvoke?: NativePickInvoke;
+  /** Aborts the web EyeDropper if the dialog goes away mid-pick. */
+  signal?: AbortSignal;
 }
 
 /** Whether a picker exists on this platform at all (drives button visibility). */
@@ -101,8 +106,11 @@ export function pickerAvailable({ platform, eyeDropper = detectEyeDropper(), nat
 }
 
 export function pickScreenColor(deps: PickerDeps): Promise<PickColorOutcome> {
-  // An explicit null means "no web picker"; only an omitted dep detects.
-  if (deps.platform === "windows") return pickWithWebEyeDropper("eyeDropper" in deps ? deps.eyeDropper ?? null : detectEyeDropper());
+  // An explicit null means "no web picker"; omitted/undefined detects,
+  // matching pickerAvailable so the pair never disagrees.
+  if (deps.platform === "windows") {
+    return pickWithWebEyeDropper(deps.eyeDropper === undefined ? detectEyeDropper() : deps.eyeDropper, deps.signal);
+  }
   if (!(deps.nativeAvailable ?? isTauri())) {
     return Promise.resolve({ status: "failed", message: "The system color picker is only available in the desktop app." });
   }

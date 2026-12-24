@@ -1917,9 +1917,11 @@ whole-molecule cleanup with the existing behavior, and check save/reopen and exp
 - Open a Custom Color slot and choose Eyedropper: the system picker appears (macOS sampler,
   Windows webview picker, Linux desktop portal), with no screen-recording permission prompt.
   Pick a color outside ChemDraft: it lands straight in the form in the current Hex/RGB/CMYK
-  mode, with no confirmation step. Reopen, choose Eyedropper, press Esc: the form is unchanged
-  and still open. On Linux with no portal running, the failure is shown in the dialog instead
-  of looking like a cancel.
+  mode, with no confirmation step. While the picker is up the form is locked ("Picking…",
+  Cancel/OK disabled) and Cmd/Ctrl+W does not close the dialog. Choose Eyedropper again and
+  press Esc (each platform): the form is unchanged and still open, with focus back on the
+  Eyedropper button. On Linux with no portal running, the failure is shown in the dialog
+  instead of looking like a cancel. Where no system picker exists, no Eyedropper button shows.
 
 ### Double and triple bond tools
 

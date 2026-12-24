@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { detectEyeDropper, pickScreenColor, pickWithNativePicker, pickWithWebEyeDropper, pickerAvailable } from "./eyedropper";
+import { detectDialogPlatform } from "./dialogProtocol";
 
 describe("eyedropper", () => {
   it("detects absence gracefully", () => {
@@ -62,6 +63,40 @@ describe("eyedropper", () => {
   it("windows: an explicit null EyeDropper is a failure, not a re-detect", async () => {
     const outcome = await pickScreenColor({ platform: "windows", eyeDropper: null, nativeAvailable: true });
     expect(outcome.status).toBe("failed");
+  });
+
+  it("detects the dialog platform, Linux included", () => {
+    for (const [platform, expected] of [["MacIntel", "macos"], ["Linux x86_64", "linux"], ["Win32", "windows"], ["", "windows"]] as const) {
+      vi.stubGlobal("navigator", { platform });
+      expect(detectDialogPlatform()).toBe(expected);
+    }
+    vi.unstubAllGlobals();
+  });
+
+  it("windows: undefined EyeDropper dep detects, like pickerAvailable", async () => {
+    class Fake { async open() { return { sRGBHex: "#010203" }; } }
+    vi.stubGlobal("EyeDropper", Fake);
+    try {
+      await expect(pickScreenColor({ platform: "windows", eyeDropper: undefined }))
+        .resolves.toEqual({ status: "picked", hex: "#010203" });
+      expect(pickerAvailable({ platform: "windows", eyeDropper: undefined })).toBe(true);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("native unavailable (web build) is a failure; malformed web results too", async () => {
+    expect((await pickScreenColor({ platform: "linux", nativeAvailable: false })).status).toBe("failed");
+    class Empty { async open() { return {} as { sRGBHex: string }; } }
+    expect((await pickWithWebEyeDropper(Empty)).status).toBe("failed");
+    expect((await pickWithNativePicker(async () => ({ status: "picked", hex: 42 }))).status).toBe("failed");
+    expect((await pickWithNativePicker(async () => ({ status: "mystery" }))).status).toBe("failed");
+    // Tauri ACL denials reject with a bare string; it must surface as-is.
+    await expect(pickWithNativePicker(async () => { throw "pick_screen_color not allowed"; }))
+      .resolves.toEqual({ status: "failed", message: "pick_screen_color not allowed" });
+    class Fake { async open() { return { sRGBHex: "#010203" }; } }
+    expect(detectEyeDropper({ EyeDropper: Fake })).toBe(Fake);
+    expect(detectEyeDropper({ EyeDropper: 42 as never })).toBeNull();
   });
 
   it("availability follows the platform picker", () => {

@@ -23,9 +23,39 @@ export function CustomColorForm({ initial, onSubmit, onCancel, onClear, onReady,
   const [values, setValues] = useState([initial.color ?? "#111111"]);
   const [picking, setPicking] = useState(false);
   const pickingRef = useRef(false);
+  const pickerButton = useRef<HTMLButtonElement>(null);
+  const restorePickerFocus = useRef(false);
+  // Runs after the button re-enables; focusing it while still disabled is a no-op.
+  useEffect(() => {
+    if (!picking && restorePickerFocus.current) {
+      restorePickerFocus.current = false;
+      pickerButton.current?.focus();
+    }
+  }, [picking]);
+  const pickAbort = useRef<AbortController | null>(null);
   const mounted = useRef(true);
-  useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; pickAbort.current?.abort(); };
+  }, []);
   const [pickError, setPickError] = useState<string | null>(null);
+  const [pickNotice, setPickNotice] = useState<string | null>(null);
+  // While picking every control is disabled, which drops focus to <body> —
+  // outside the form — so the form's own keydown guard would never see
+  // Esc/Cmd+W. Listen on the document (capture) for the pick's duration:
+  // Esc belongs to the system picker, and the dialog must not close out
+  // from under it.
+  useEffect(() => {
+    if (!picking) return;
+    const guard = (event: KeyboardEvent) => {
+      const modifier = platform === "macos" ? event.metaKey : event.ctrlKey;
+      if (event.key === "Escape" || modifier && event.key.toLowerCase() === "w") {
+        event.preventDefault(); event.stopPropagation();
+      }
+    };
+    document.addEventListener("keydown", guard, true);
+    return () => document.removeEventListener("keydown", guard, true);
+  }, [picking, platform]);
   const showPicker = pickColor !== undefined || pickerAvailable({ platform });
   const parsed = mode === "Hex" ? parseHexColorInput(values[0]) : mode === "RGB" ? parseRgbColorInput(values[0], values[1], values[2])
     : parseCmykColorInput(values[0], values[1], values[2], values[3]);
@@ -34,16 +64,11 @@ export function CustomColorForm({ initial, onSubmit, onCancel, onClear, onReady,
     if (form.current) onReady?.(form.current);
   }, [onReady, mode, error, parsed.ok ? "" : parsed.message]);
   const labels = mode === "Hex" ? ["Hex color"] : mode === "RGB" ? ["Red", "Green", "Blue"] : ["Cyan", "Magenta", "Yellow", "Black"];
-  return <form ref={form} className="cd-page-size-form cd-dialog-fit cd-custom-color-form" aria-label="Custom Color" aria-busy={busy}
+  return <form ref={form} className="cd-page-size-form cd-dialog-fit cd-custom-color-form" aria-label="Custom Color" aria-busy={busy || picking}
     onCompositionStart={() => { composing.current = true; }} onCompositionEnd={() => { composing.current = false; }}
     onKeyDown={event => {
       if (composing.current || event.nativeEvent.isComposing || event.keyCode === 229) return;
       const modifier = platform === "macos" ? event.metaKey : event.ctrlKey;
-      // While the system picker is up, Esc belongs to it (cancel = form
-      // unchanged) and the dialog must not close out from under it.
-      if (picking && (event.key === "Escape" || modifier && event.key.toLowerCase() === "w")) {
-        event.preventDefault(); event.stopPropagation(); return;
-      }
       if (event.key === "Escape" || modifier && event.key.toLowerCase() === "w") { event.preventDefault(); event.stopPropagation(); onCancel(); }
       if (event.key === "F5" || modifier && event.key.toLowerCase() === "r") event.preventDefault();
     }} onSubmit={event => { event.preventDefault(); if (!parsed.ok || busy || picking || submitting.current || composing.current) return; submitting.current = true; onSubmit(parsed.hex); }}>
@@ -58,22 +83,34 @@ export function CustomColorForm({ initial, onSubmit, onCancel, onClear, onReady,
         }} /></label>)}</div>
       <div className="custom-color-preview" role="img" aria-label={`Color preview: ${parsed.ok ? parsed.hex : "invalid color"}`}
         style={{ backgroundColor: parsed.ok ? parsed.hex : "transparent" }} />
-      {showPicker && <button type="button" disabled={busy || picking} aria-busy={picking} onClick={() => {
+      {showPicker && <button ref={pickerButton} type="button" disabled={busy || picking} aria-busy={picking} onClick={() => {
         if (pickingRef.current) return;
-        pickingRef.current = true; setPicking(true); setPickError(null);
+        pickingRef.current = true; setPicking(true); setPickError(null); setPickNotice(null);
         const modeAtPick = mode;
-        void (pickColor ?? (() => pickScreenColor({ platform })))()
+        const abort = new AbortController();
+        pickAbort.current = abort;
+        // Promise.resolve().then(...) so even a synchronous throw from the
+        // picker becomes a shown failure instead of a permanently locked form.
+        void Promise.resolve()
+          .then(() => (pickColor ?? (() => pickScreenColor({ platform, signal: abort.signal })))())
           .catch((): PickColorOutcome => ({ status: "failed", message: "The system color picker could not be opened." }))
           .then(outcome => {
             pickingRef.current = false;
+            if (pickAbort.current === abort) pickAbort.current = null;
             if (!mounted.current) return;
             setPicking(false);
             // A pick goes straight into the form; Esc (cancelled) leaves it
             // untouched; a failure is shown, never mistaken for a cancel.
-            if (outcome.status === "picked") setValues(valuesFor(modeAtPick, outcome.hex));
-            else if (outcome.status === "failed") setPickError(outcome.message);
+            if (outcome.status === "picked") {
+              setValues(valuesFor(modeAtPick, outcome.hex));
+              setPickNotice(`Picked ${outcome.hex}.`);
+            } else if (outcome.status === "failed") setPickError(outcome.message);
+            // Disabling the button dropped focus to <body>; restore it once
+            // re-enabled so keyboard flow (Esc, Tab) works without a click.
+            restorePickerFocus.current = true;
           });
       }}>{picking ? "Picking…" : "Eyedropper"}</button>}
+      {pickNotice !== null && <p role="status">{pickNotice}</p>}
       {pickError !== null && <p role="alert">{pickError}</p>}
       {mode === "CMYK" && <p>{CMYK_APPROXIMATION_NOTE}</p>}
       <p id="custom-color-error" role="status">{error ?? (!parsed.ok ? parsed.message : "")}</p>

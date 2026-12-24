@@ -80,8 +80,8 @@ pub(crate) async fn pick_screen_color(
 /// display-native color space.
 #[cfg(target_os = "macos")]
 async fn pick_macos(app: AppHandle) -> Result<PickColorResponse, PickColorError> {
-    use objc2_app_kit::{NSColor, NSColorSampler, NSColorSpace};
     use objc2::MainThreadMarker;
+    use objc2_app_kit::{NSColor, NSColorSampler, NSColorSpace};
     use std::sync::{mpsc, Mutex};
 
     let (sender, receiver) = mpsc::channel::<Result<PickColorResponse, PickColorError>>();
@@ -147,14 +147,24 @@ async fn pick_macos(app: AppHandle) -> Result<PickColorResponse, PickColorError>
 async fn pick_linux() -> Result<PickColorResponse, PickColorError> {
     use futures_lite::StreamExt;
     use std::collections::HashMap;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Duration;
     use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
     use zbus::{Connection, Proxy};
 
-    static NEXT_TOKEN: AtomicU64 = AtomicU64::new(0);
+    // The portal spec asks for a handle_token that is unique and not
+    // guessable: it names the Request object other local processes could
+    // otherwise close or eavesdrop on.
+    let mut random = [0_u8; 16];
+    getrandom::fill(&mut random)
+        .map_err(|_| failed("The system color picker could not start securely."))?;
+    let token = format!(
+        "chemdraft_pick_color_{}",
+        random.iter().map(|byte| format!("{byte:02x}")).collect::<String>()
+    );
 
-    let connection = Connection::session()
+    let connection = tokio::time::timeout(Duration::from_secs(10), Connection::session())
         .await
+        .map_err(|_| failed("The session bus did not answer for the desktop portal."))?
         .map_err(|error| failed(format!("No session bus for the desktop portal: {error}")))?;
     let sender = connection
         .unique_name()
@@ -162,11 +172,6 @@ async fn pick_linux() -> Result<PickColorResponse, PickColorError> {
         .as_str()
         .trim_start_matches(':')
         .replace('.', "_");
-    let token = format!(
-        "chemdraft_pick_color_{}_{}",
-        std::process::id(),
-        NEXT_TOKEN.fetch_add(1, Ordering::Relaxed)
-    );
     let request_path = format!("/org/freedesktop/portal/desktop/request/{sender}/{token}");
     let request = Proxy::new(
         &connection,
@@ -200,19 +205,60 @@ async fn pick_linux() -> Result<PickColorResponse, PickColorError> {
     // A portal that ignores handle_token answers on a different Request
     // object than the one subscribed above; waiting would hang the dialog.
     if handle.as_str() != request_path {
+        // Close the orphaned interaction instead of leaving its picker up.
+        close_portal_request(&connection, handle.as_str()).await;
         return Err(failed(
             "The desktop portal answered on an unexpected request path.",
         ));
     }
 
-    let message = responses
-        .next()
-        .await
-        .ok_or_else(|| failed("The desktop portal closed the color pick without an answer."))?;
+    // Same hang guard as macOS: a portal that accepts the pick and never
+    // answers must not lock the dialog for good.
+    let message = match tokio::time::timeout(Duration::from_secs(600), responses.next()).await {
+        Ok(Some(message)) => message,
+        Ok(None) => {
+            return Err(failed(
+                "The desktop portal closed the color pick without an answer.",
+            ))
+        }
+        Err(_) => {
+            close_portal_request(&connection, &request_path).await;
+            return Err(failed("The system color picker closed without an answer."));
+        }
+    };
     let (response, results): (u32, HashMap<String, OwnedValue>) = message
         .body()
         .deserialize()
         .map_err(|error| failed(format!("The desktop portal sent an unreadable answer: {error}")))?;
+    portal_outcome(response, &results)
+}
+
+/// Best-effort `Request.Close` so an abandoned pick does not leave the
+/// portal's picker UI up or conflict with the next pick.
+#[cfg(target_os = "linux")]
+async fn close_portal_request(connection: &zbus::Connection, path: &str) {
+    use std::time::Duration;
+    let close = async {
+        let request = zbus::Proxy::new(
+            connection,
+            "org.freedesktop.portal.Desktop",
+            path,
+            "org.freedesktop.portal.Request",
+        )
+        .await
+        .ok()?;
+        request.call::<_, _, ()>("Close", &()).await.ok()
+    };
+    let _ = tokio::time::timeout(Duration::from_secs(2), close).await;
+}
+
+/// Portal Response codes: 0 = picked, 1 = user cancelled, anything else is
+/// a failure — never a silent cancellation.
+#[cfg(target_os = "linux")]
+fn portal_outcome(
+    response: u32,
+    results: &std::collections::HashMap<String, zbus::zvariant::OwnedValue>,
+) -> Result<PickColorResponse, PickColorError> {
     match response {
         0 => {
             let color = results
@@ -238,7 +284,11 @@ fn unit_rgb_from_portal_value(value: &zbus::zvariant::OwnedValue) -> Option<(f64
         return None;
     };
     match structure.fields() {
-        [Value::F64(red), Value::F64(green), Value::F64(blue)] => Some((*red, *green, *blue)),
+        [Value::F64(red), Value::F64(green), Value::F64(blue)]
+            if red.is_finite() && green.is_finite() && blue.is_finite() =>
+        {
+            Some((*red, *green, *blue))
+        }
         _ => None,
     }
 }
@@ -272,5 +322,44 @@ mod tests {
             serde_json::to_value(failed("nope")).unwrap(),
             serde_json::json!({ "kind": "failed", "message": "nope" })
         );
+        assert_eq!(
+            serde_json::to_value(PickColorError::Unsupported("nope".to_string())).unwrap(),
+            serde_json::json!({ "kind": "unsupported", "message": "nope" })
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn portal_response_codes_distinguish_pick_cancel_and_failure() {
+        use std::collections::HashMap;
+        use zbus::zvariant::{OwnedValue, Structure, Value};
+
+        let mut results = HashMap::new();
+        let color = Structure::from((0.2, 0.4, 0.6));
+        results.insert(
+            "color".to_string(),
+            OwnedValue::try_from(Value::Structure(color)).unwrap(),
+        );
+        assert_eq!(
+            portal_outcome(0, &results).unwrap(),
+            PickColorResponse::Picked {
+                hex: "#336699".to_string()
+            }
+        );
+        assert_eq!(
+            portal_outcome(1, &HashMap::new()).unwrap(),
+            PickColorResponse::Cancelled
+        );
+        assert!(portal_outcome(2, &HashMap::new()).is_err());
+        assert!(portal_outcome(0, &HashMap::new()).is_err());
+
+        // A non-finite channel is a failure, not a silently zeroed color.
+        let mut nan_results = HashMap::new();
+        let nan_color = Structure::from((f64::NAN, 0.4, 0.6));
+        nan_results.insert(
+            "color".to_string(),
+            OwnedValue::try_from(Value::Structure(nan_color)).unwrap(),
+        );
+        assert!(portal_outcome(0, &nan_results).is_err());
     }
 }
