@@ -1932,16 +1932,18 @@ whole-molecule cleanup with the existing behavior, and check save/reopen and exp
   portal answers or at the 600 s timeout (which closes the portal request); if closing
   the portal request fails (600 s response timeout, 30 s call timeout, or unexpected
   handle), "already in progress" lasts until the app restarts. If a Cancel/Close send
-  itself fails, the error shows in the dialog and Cancel/Eyedropper work again (retry
-  closes). With a pick up in one Custom Color
-  dialog, start one in another tab's dialog: it reports a pick is already in progress
+  itself fails, the error shows in the dialog and Cancel works again (retry closes);
+  Eyedropper re-enables once any action the cancel interrupted has settled. With a pick
+  up in one Custom Color dialog, start one in another tab's dialog: it reports a pick is already in progress
   instead of stacking. Force a picker failure on macOS and Windows too (not just Linux):
   each shows its message in the dialog, distinct from an Esc cancel. (Fault-injection
   items above — portal-close failure, Cancel/Close send failure, forced picker failure,
   600 s timeouts — need a shortened-timeout/fault-injected build or a stopped portal;
   they are not reachable from the stock UI.) Also spot-check the shared cancel paths
   this slice touched: Skip tour during a pending tour command, Cancel during a pending
-  export, and Cancel during a pending page-size apply each leave the dialog usable.
+  export, and Cancel during a pending page-size apply — a successful cancel closes the
+  dialog; with a fault-injected cancel-send failure the dialog stays open, shows the
+  error, and Cancel can retry while the interrupted action settles.
 
 ### Double and triple bond tools
 

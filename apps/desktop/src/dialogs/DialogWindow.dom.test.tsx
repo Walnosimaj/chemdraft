@@ -697,3 +697,41 @@ it("owner error receipt under a plain cancel id recovers the dialog", async () =
   const cancels = host.send.mock.calls.filter(([, m]) => m.type === "action" && m.data.action === "cancel");
   expect(cancels).toHaveLength(2);
 });
+
+it("plain cancel that is never acknowledged recovers at its deadline", async () => {
+  const button = (text: string) => [...container.querySelectorAll<HTMLButtonElement>("button")].find(b => b.textContent === text)!;
+  host.send.mockImplementationOnce(() => new Promise(() => {}));
+  await act(async () => button("Cancel").click());
+  await act(async () => { vi.advanceTimersByTime(31000); });
+  expect(container.textContent).toContain("did not acknowledge");
+  await act(async () => button("Cancel").click());
+  const cancels = host.send.mock.calls.filter(([, m]) => m.type === "action" && m.data.action === "cancel");
+  expect(cancels).toHaveLength(2);
+});
+
+it("late rejection from a superseded cancel does not clobber its retry", async () => {
+  const button = (text: string) => [...container.querySelectorAll<HTMLButtonElement>("button")].find(b => b.textContent === text)!;
+  await act(async () => button("Apply").click());
+  let rejectFirst!: (e: Error) => void;
+  host.send.mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectFirst = reject; }));
+  await act(async () => button("Cancel").click());
+  await act(async () => { vi.advanceTimersByTime(31000); });
+  expect(container.textContent).toContain("did not acknowledge");
+  host.send.mockImplementationOnce(() => new Promise(() => {}));
+  await act(async () => button("Cancel").click());
+  await act(async () => rejectFirst(new Error("late failure")));
+  // Second cancel still in flight: no stale error, retry not unlatched early.
+  expect(container.textContent).not.toContain("late failure");
+  const cancels = () => host.send.mock.calls.filter(([, m]) => m.type === "action" && m.data.action === "cancel");
+  await act(async () => button("Cancel").click());
+  expect(cancels()).toHaveLength(2);
+});
+
+it("blank cancel-id error receipt shows the generic cancel failure", async () => {
+  const button = (text: string) => [...container.querySelectorAll<HTMLButtonElement>("button")].find(b => b.textContent === text)!;
+  await act(async () => button("Apply").click());
+  await act(async () => button("Cancel").click());
+  const cancel = host.send.mock.calls.at(-1)![1] as DialogMessage;
+  await act(async () => host.receive!({ ...snapshot, type: "result", requestId: cancel.requestId, data: { status: "error", error: "" } }));
+  expect(container.textContent).toContain("Cancel failed");
+});
