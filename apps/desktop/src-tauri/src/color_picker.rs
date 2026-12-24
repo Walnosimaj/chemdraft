@@ -58,7 +58,10 @@ fn hex_from_unit_rgb(red: f64, green: f64, blue: f64) -> String {
 /// backstop for a holder that dies without releasing (webview crash, a
 /// native session that never answers): after it, the next pick may proceed
 /// instead of reporting "already in progress" until the app restarts. It is
-/// longer than every pick timeout, so it never steals a live pick.
+/// longer than every pick timeout; a picker still live past it (sampler
+/// left up, portal interaction under supervision) can be stacked on by
+/// the next pick — the bounded exception that keeps a dead holder from
+/// disabling picking until restart.
 const PICK_LEASE: std::time::Duration = std::time::Duration::from_secs(900);
 
 struct PickLease {
@@ -104,6 +107,16 @@ fn release_pick_lock(owner: &str) {
     }
 }
 
+/// Unique owner per native pick: a stale holder whose lease expired must
+/// not free a newer pick from the same dialog slot (same label) when it
+/// finally answers. Windows gets the same property from its token.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn native_pick_owner(label: &str) -> String {
+    static NEXT_NATIVE_PICK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let sequence = NEXT_NATIVE_PICK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("{label}:native:{sequence}")
+}
+
 /// Host-generated Custom Color dialog labels: `dialog-main-customColor-<slot>`.
 /// Must stay in step with the capability's window pattern.
 fn is_custom_color_dialog_label(label: &str) -> bool {
@@ -129,7 +142,7 @@ pub(crate) async fn pick_screen_color(
     #[cfg(not(target_os = "macos"))]
     let _ = &app;
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    let in_flight = match PickInFlight::acquire(format!("{}:native", window.label())) {
+    let in_flight = match PickInFlight::acquire(native_pick_owner(window.label())) {
         Some(guard) => guard,
         None => return Err(failed("A system color pick is already in progress.")),
     };
@@ -323,7 +336,7 @@ async fn pick_linux(in_flight: PickInFlight) -> Result<PickColorResponse, PickCo
         .await?;
         Ok::<_, zbus::Error>((responses, portal))
     };
-    let (mut responses, portal) = tokio::time::timeout(Duration::from_secs(10), setup)
+    let (responses, portal) = tokio::time::timeout(Duration::from_secs(10), setup)
         .await
         .map_err(|_| failed("The desktop portal did not answer."))?
         .map_err(|error| failed(format!("The desktop portal is unavailable: {error}")))?;
@@ -349,22 +362,29 @@ async fn pick_linux(in_flight: PickInFlight) -> Result<PickColorResponse, PickCo
             // The call may still create the request late; supervised
             // cleanup keeps the lock while that interaction may be live
             // and releases it once it has ended — never permanently.
-            supervise_portal_cleanup(connection, request_path, Some(responses), in_flight);
+            supervise_portal_cleanup(connection, request_path, Some(responses), in_flight, true);
             return Err(failed("The desktop portal did not answer."));
         }
     };
     // A portal that ignores handle_token answers on a different Request
     // object than the one subscribed above. The portal spec's compatibility
     // fallback is to move the subscription to the returned handle and carry
-    // on; a Response fired in the milliseconds before the new subscription
-    // lands would be missed, which the hang guard below then bounds.
+    // on; a Response fired before the new subscription lands (bounded at
+    // 10 s, picker live throughout) would be missed, which the hang guard
+    // below then bounds.
     let mut responses = if handle.as_str() == request_path {
         responses
     } else {
         match subscribe_portal_response(&connection, handle.as_str()).await {
             Some(stream) => stream,
             None => {
-                supervise_portal_cleanup(connection, handle.as_str().to_string(), None, in_flight);
+                supervise_portal_cleanup(
+                    connection,
+                    handle.as_str().to_string(),
+                    None,
+                    in_flight,
+                    false,
+                );
                 return Err(failed(
                     "The desktop portal answered on an unexpected request path.",
                 ));
@@ -383,7 +403,7 @@ async fn pick_linux(in_flight: PickInFlight) -> Result<PickColorResponse, PickCo
             ))
         }
         Err(_) => {
-            supervise_portal_cleanup(connection, request_path, Some(responses), in_flight);
+            supervise_portal_cleanup(connection, request_path, Some(responses), in_flight, false);
             return Err(failed("The system color picker closed without an answer."));
         }
     };
@@ -425,9 +445,12 @@ async fn subscribe_portal_response(
 
 #[cfg(target_os = "linux")]
 enum PortalClose {
-    /// Close accepted, or the request object is already gone: the
-    /// interaction has ended either way.
-    Ended,
+    /// Close accepted: the interaction is ending.
+    Closed,
+    /// The request object does not exist. After a returned handle that
+    /// means it already ended; on the call-timeout path it may instead
+    /// mean the portal has not created it yet.
+    Gone,
     /// Close failed for a reason that may be transient; the picker may
     /// still be live.
     Failed,
@@ -449,7 +472,7 @@ async fn close_portal_request(connection: &zbus::Connection, path: &str) -> Port
         request.call::<_, _, ()>("Close", &()).await
     };
     match tokio::time::timeout(Duration::from_secs(2), close).await {
-        Ok(Ok(())) => PortalClose::Ended,
+        Ok(Ok(())) => PortalClose::Closed,
         Ok(Err(error)) => {
             // A request that no longer exists has already ended; only
             // other errors leave the interaction possibly live.
@@ -458,7 +481,7 @@ async fn close_portal_request(connection: &zbus::Connection, path: &str) -> Port
                 || text.contains("UnknownInterface")
                 || text.contains("UnknownMethod")
             {
-                PortalClose::Ended
+                PortalClose::Gone
             } else {
                 PortalClose::Failed
             }
@@ -480,19 +503,30 @@ fn supervise_portal_cleanup(
     path: String,
     responses: Option<zbus::SignalStream<'static>>,
     in_flight: PickInFlight,
+    request_may_not_exist_yet: bool,
 ) {
     use futures_lite::StreamExt;
     use std::time::Duration;
     tokio::spawn(async move {
         let _in_flight = in_flight;
         let mut responses = responses;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(600);
+        let started = tokio::time::Instant::now();
+        let deadline = started + Duration::from_secs(600);
         loop {
-            if matches!(
-                close_portal_request(&connection, &path).await,
-                PortalClose::Ended
-            ) {
-                return;
+            match close_portal_request(&connection, &path).await {
+                PortalClose::Closed => return,
+                // Call-timeout path: the portal may not have exported the
+                // Request object yet, so "gone" proves nothing for a grace
+                // window — keep watching (the Response stream below) and
+                // retrying Close instead of freeing the lock while the
+                // picker is about to appear unwatched.
+                PortalClose::Gone
+                    if !request_may_not_exist_yet
+                        || tokio::time::Instant::now() >= started + Duration::from_secs(30) =>
+                {
+                    return;
+                }
+                PortalClose::Gone | PortalClose::Failed => {}
             }
             if tokio::time::Instant::now() >= deadline {
                 return;

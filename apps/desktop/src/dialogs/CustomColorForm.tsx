@@ -27,8 +27,11 @@ export function CustomColorForm({ initial, onSubmit, onCancel, onClear, onReady,
   const [closing, setClosing] = useState(false);
   const cancelButton = useRef<HTMLButtonElement>(null);
   const closingRef = useRef(false);
+  const pickingRef = useRef(false);
   const requestCancel = () => {
-    if (closingRef.current) return;
+    // Ref guards, not just disabled state: same-task dispatch can reach
+    // these handlers before React flushes the disabled attributes.
+    if (closingRef.current || pickingRef.current) return;
     closingRef.current = true; setClosing(true); onCancel();
   };
   // If the host reports an error instead of closing (cancel send failed),
@@ -45,7 +48,6 @@ export function CustomColorForm({ initial, onSubmit, onCancel, onClear, onReady,
     restoreCancelFocus.current = false;
     if (document.activeElement === document.body) cancelButton.current?.focus();
   }, [closing]);
-  const pickingRef = useRef(false);
   const pickerButton = useRef<HTMLButtonElement>(null);
   const restorePickerFocus = useRef(false);
   // Runs after the button re-enables; focusing it while still disabled is a no-op.
@@ -96,7 +98,7 @@ export function CustomColorForm({ initial, onSubmit, onCancel, onClear, onReady,
       const modifier = platform === "macos" ? event.metaKey : event.ctrlKey;
       if (event.key === "Escape" || modifier && event.key.toLowerCase() === "w") { event.preventDefault(); event.stopPropagation(); requestCancel(); }
       if (event.key === "F5" || modifier && event.key.toLowerCase() === "r") event.preventDefault();
-    }} onSubmit={event => { event.preventDefault(); if (!parsed.ok || busy || picking || closing || submitting.current || composing.current) return; submitting.current = true; onSubmit(parsed.hex); }}>
+    }} onSubmit={event => { event.preventDefault(); if (!parsed.ok || busy || picking || pickingRef.current || closing || closingRef.current || submitting.current || composing.current) return; submitting.current = true; onSubmit(parsed.hex); }}>
     <div className="cd-dialog-fit-body"><h2>Custom Color {initial.swatch}, Slot {initial.slot}</h2>
       <label>Color mode<select className="native-dialog-panel-select" autoFocus value={mode} disabled={busy || picking || closing} onChange={event => {
         if (!parsed.ok) return;
@@ -111,7 +113,7 @@ export function CustomColorForm({ initial, onSubmit, onCancel, onClear, onReady,
       <div className="custom-color-preview" role="img" aria-label={`Color preview: ${parsed.ok ? parsed.hex : "invalid color"}`}
         style={{ backgroundColor: parsed.ok ? parsed.hex : "transparent" }} />
       {showPicker && <button ref={pickerButton} type="button" disabled={busy || picking || closing} aria-busy={picking} onClick={() => {
-        if (pickingRef.current || closing) return;
+        if (pickingRef.current || closing || closingRef.current || submitting.current) return;
         pickingRef.current = true; setPicking(true); setPickError(null); setPickNotice("Picking a color…");
         const modeAtPick = mode;
         const abort = new AbortController();
@@ -144,7 +146,7 @@ export function CustomColorForm({ initial, onSubmit, onCancel, onClear, onReady,
       {mode === "CMYK" && <p>{CMYK_APPROXIMATION_NOTE}</p>}
       <p id="custom-color-error" role="status">{error ?? (!parsed.ok ? parsed.message : "")}</p>
     </div><div className="cd-page-size-buttons cd-dialog-fit-footer">
-      {initial.color !== null && <button type="button" disabled={busy || picking || closing} onClick={() => { if (submitting.current || closing) return; submitting.current = true; onClear(); }}>Clear</button>}
+      {initial.color !== null && <button type="button" disabled={busy || picking || closing} onClick={() => { if (submitting.current || pickingRef.current || closing || closingRef.current) return; submitting.current = true; onClear(); }}>Clear</button>}
       <button ref={cancelButton} type="button" disabled={picking || closing} onClick={requestCancel}>Cancel</button><button type="submit" disabled={!parsed.ok || busy || picking || closing}>OK</button>
     </div>
   </form>;

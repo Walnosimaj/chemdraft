@@ -66,10 +66,16 @@ export async function pickWithWebEyeDropper(
   timeoutMs = 600_000,
   onSettled?: () => void,
 ): Promise<PickColorOutcome> {
+  // onSettled fires on every return path: pickScreenColor releases the
+  // host lock from it, so an early return that skipped it would leak the
+  // just-acquired lease (reachable when a hung open() outlives its lease
+  // and the same dialog retries into the still-latched flag below).
   if (!ctor) {
+    onSettled?.();
     return { status: "failed", message: "This system has no color picker ChemDraft can use." };
   }
   if (webPickInFlight) {
+    onSettled?.();
     return { status: "failed", message: "A system color pick is already in progress." };
   }
   webPickInFlight = true;
@@ -90,7 +96,9 @@ export async function pickWithWebEyeDropper(
     }, timeoutMs);
   });
   const pick = (async (): Promise<PickColorOutcome> => {
-    const startedAt = Date.now();
+    // Monotonic clock: a wall-clock step mid-pick must not flip the
+    // instant-AbortError discrimination below either way.
+    const startedAt = performance.now();
     try {
       const result = await new ctor().open({ signal: abort.signal });
       return pickedOutcome(result?.sRGBHex);
@@ -107,7 +115,7 @@ export async function pickWithWebEyeDropper(
         // abort we requested (dialog gone) is a cancel at any speed. The
         // worst case for a sub-300 ms human Esc is a failure message with
         // the form unchanged — the user just picks again.
-        if (!signal?.aborted && Date.now() - startedAt < 300) {
+        if (!signal?.aborted && performance.now() - startedAt < 300) {
           return { status: "failed", message: "The system color picker could not be opened." };
         }
         return { status: "cancelled" };
@@ -185,9 +193,17 @@ export async function pickScreenColor(deps: PickerDeps): Promise<PickColorOutcom
     } catch (error) {
       return { status: "failed", message: failureMessage(error) };
     }
-    return pickWithWebEyeDropper(ctor, deps.signal, undefined, () => {
+    const release = () => {
       void run("release_color_pick_lock", { token }).catch(() => undefined);
-    });
+    };
+    // The dialog may have gone away while the acquire was in flight; do
+    // not open a picker for it (a pre-aborted signal should reject, but
+    // the picker must not outlive the dialog if it presents anyway).
+    if (deps.signal?.aborted) {
+      release();
+      return { status: "cancelled" };
+    }
+    return pickWithWebEyeDropper(ctor, deps.signal, undefined, release);
   }
   if (!(deps.nativeAvailable ?? isTauri())) {
     return { status: "failed", message: "The system color picker is only available in the desktop app." };

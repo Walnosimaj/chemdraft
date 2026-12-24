@@ -260,4 +260,51 @@ describe("windows host pick lock", () => {
       vi.useRealTimers();
     }
   });
+
+  it("a retry into the latched same-realm flag releases its own lease", async () => {
+    // First open() hangs; its lease eventually expires host-side, so a
+    // retry's acquire succeeds — but the local flag is still latched and
+    // the retry must release the lease it just took, not leak it.
+    let settle!: (result: { sRGBHex: string }) => void;
+    class Hanging { open() { return new Promise<{ sRGBHex: string }>(resolve => { settle = resolve; }); } }
+    const calls: [string, string][] = [];
+    const nativeInvoke = vi.fn(async (command: string, args?: Record<string, unknown>) => {
+      calls.push([command, String(args?.token)]);
+    });
+    const first = pickScreenColor({ platform: "windows", nativeAvailable: true, nativeInvoke, eyeDropper: Hanging });
+    await vi.waitFor(() => expect(calls.map(([command]) => command)).toEqual(["acquire_color_pick_lock"]));
+    await expect(pickScreenColor({ platform: "windows", nativeAvailable: true, nativeInvoke, eyeDropper: Hanging }))
+      .resolves.toEqual({ status: "failed", message: "A system color pick is already in progress." });
+    // Second acquire released with its own token; first lease still held.
+    expect(calls.map(([command]) => command)).toEqual(
+      ["acquire_color_pick_lock", "acquire_color_pick_lock", "release_color_pick_lock"]);
+    expect(calls[2]![1]).toBe(calls[1]![1]);
+    expect(calls[1]![1]).not.toBe(calls[0]![1]);
+    settle({ sRGBHex: "#aabbcc" });
+    await expect(first).resolves.toEqual({ status: "picked", hex: "#aabbcc" });
+    await vi.waitFor(() => expect(calls).toHaveLength(4));
+    expect(calls[3]).toEqual(["release_color_pick_lock", calls[0]![1]]);
+  });
+
+  it("aborting during the lock acquire never opens the picker and releases", async () => {
+    let opened = false;
+    class Fake { async open() { opened = true; return { sRGBHex: "#010203" }; } }
+    let grantAcquire!: () => void;
+    const commands: string[] = [];
+    const nativeInvoke = vi.fn((command: string) => {
+      commands.push(command);
+      return command === "acquire_color_pick_lock"
+        ? new Promise<void>(resolve => { grantAcquire = resolve; })
+        : Promise.resolve();
+    });
+    const abort = new AbortController();
+    const pending = pickScreenColor(
+      { platform: "windows", nativeAvailable: true, nativeInvoke, eyeDropper: Fake, signal: abort.signal });
+    await vi.waitFor(() => expect(commands).toEqual(["acquire_color_pick_lock"]));
+    abort.abort();
+    grantAcquire();
+    await expect(pending).resolves.toEqual({ status: "cancelled" });
+    expect(opened).toBe(false);
+    expect(commands).toEqual(["acquire_color_pick_lock", "release_color_pick_lock"]);
+  });
 });

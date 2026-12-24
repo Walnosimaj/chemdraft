@@ -1,18 +1,15 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "color-picker",
-  "description": "Allow only the Custom Color dialog window to invoke the system screen color picker (NSColorSampler on macOS, desktop portal PickColor on Linux) and the app-wide pick lock (Windows webview EyeDropper).",
+  "description": "Allow only the Custom Color dialog window to invoke the native system screen color picker (NSColorSampler on macOS, desktop portal PickColor on Linux).",
   "platforms": [
     "macOS",
-    "linux",
-    "windows"
+    "linux"
   ],
   "windows": [
     "dialog-main-customColor-*"
   ],
   "permissions": [
-    "allow-pick-screen-color",
-    "allow-acquire-color-pick-lock",
-    "allow-release-color-pick-lock"
+    "allow-pick-screen-color"
   ]
 }

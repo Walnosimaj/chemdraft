@@ -1922,7 +1922,8 @@ whole-molecule cleanup with the existing behavior, and check save/reopen and exp
   While the picker is up the whole form is locked ("Picking…", mode select, inputs,
   Clear/Cancel/OK disabled) and Cmd/Ctrl+W does not close the dialog. Choose Eyedropper again and
   press Esc (each platform): the form is unchanged and still open, with focus back on the
-  Eyedropper button. On Linux with no portal running, the failure is shown in the dialog
+  Eyedropper button (on Windows a sub-300 ms Esc may instead show "could not be opened"
+  — the instant-AbortError discrimination — with the form still unchanged). On Linux with no portal running, the failure is shown in the dialog
   instead of looking like a cancel. Portal backends differ on Esc: GNOME reports a
   cancellation; wlroots/Sway (xdg-desktop-portal-wlr) surfaces Esc as portal response 2,
   which shows the neutral "The color pick ended without a color." with the form unchanged
@@ -1936,7 +1937,9 @@ whole-molecule cleanup with the existing behavior, and check save/reopen and exp
   aborted with the dialog, so picking again works immediately. On macOS the abandoned
   pick stays in flight until the sampler itself answers — the 600 s timeout only ends
   the wait, it does not release the pick — so the reopened dialog reports a pick is
-  already in progress instead of picking again. On Linux the pick is released when the
+  already in progress instead of picking again. Bounded exception on every platform:
+  after the 900 s lease a still-live abandoned picker can be stacked on, so a dead
+  holder never disables picking until restart. On Linux the pick is released when the
   portal answers or at the 600 s timeout (which closes the portal request); if closing
   the portal request fails (600 s response timeout or 30 s call timeout), supervised
   cleanup retries the close and watches for the answer, holding "already in progress"

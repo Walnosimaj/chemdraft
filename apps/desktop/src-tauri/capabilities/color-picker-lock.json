@@ -1,0 +1,15 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "color-picker-lock",
+  "description": "Allow only the Custom Color dialog window to take the app-wide pick lock around the Windows webview EyeDropper, so two dialogs cannot stack system pickers.",
+  "platforms": [
+    "windows"
+  ],
+  "windows": [
+    "dialog-main-customColor-*"
+  ],
+  "permissions": [
+    "allow-acquire-color-pick-lock",
+    "allow-release-color-pick-lock"
+  ]
+}
