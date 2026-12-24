@@ -292,7 +292,7 @@ function DialogWindowContent({ hostId }: { hostId: string }) {
     }
   };
   failCancellationRef.current = failCancellation;
-  // An interrupting cancel gets its own acknowledgement deadline: without
+  // Every cancel gets its own acknowledgement deadline: without
   // one, a cancel that is never settled latches the dialog forever.
   const startCancelDeadline = (interrupted: boolean) => {
     const cancelId = cancellationRequestId.current;
