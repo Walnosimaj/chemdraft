@@ -904,3 +904,43 @@ it("lost-reply rejection after a progress receipt keeps the action pending", asy
   expect(container.textContent).toContain("Apply failed");
   expect(button("Apply").disabled).toBe(false);
 });
+
+it("acknowledged cancel and interrupted action both survive lost-reply rejections", async () => {
+  const button = (text: string) => [...container.querySelectorAll<HTMLButtonElement>("button")].find(b => b.textContent === text)!;
+  let rejectApply!: (e: Error) => void;
+  host.send.mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectApply = reject; }));
+  await act(async () => button("Apply").click());
+  const apply = host.send.mock.calls.at(-1)![1] as DialogMessage;
+  let rejectCancel!: (e: Error) => void;
+  host.send.mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectCancel = reject; }));
+  await act(async () => button("Cancel").click());
+  const cancel = host.send.mock.calls.at(-1)![1] as DialogMessage;
+  // Owner accepts the cancel, then the interrupted Apply receipt queues.
+  await act(async () => host.receive!({ ...snapshot, type: "result", requestId: cancel.requestId, data: { status: "accepted" } }));
+  await act(async () => host.receive!({ ...snapshot, type: "result", requestId: apply.requestId, data: { status: "applied" } }));
+  await act(async () => rejectCancel(new Error("cancel reply lost")));
+  await act(async () => rejectApply(new Error("apply reply lost")));
+  expect(button("Apply").disabled).toBe(true);
+  expect(container.textContent).not.toContain("reply lost");
+});
+
+it("queued receipt after a lost-reply rejection keeps busy when the cancel then fails", async () => {
+  const button = (text: string) => [...container.querySelectorAll<HTMLButtonElement>("button")].find(b => b.textContent === text)!;
+  let rejectApply!: (e: Error) => void;
+  host.send.mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectApply = reject; }));
+  await act(async () => button("Apply").click());
+  const apply = host.send.mock.calls.at(-1)![1] as DialogMessage;
+  let rejectCancel!: (e: Error) => void;
+  host.send.mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectCancel = reject; }));
+  await act(async () => button("Cancel").click());
+  // Apply send rejects first (lost reply), then its accepted receipt queues.
+  await act(async () => rejectApply(new Error("apply reply lost")));
+  await act(async () => host.receive!({ ...snapshot, type: "result", requestId: apply.requestId, data: { status: "accepted" } }));
+  await act(async () => rejectCancel(new Error("Cancel failed")));
+  // Replay proves Apply is in flight host-side: form stays locked.
+  expect(button("Apply").disabled).toBe(true);
+  expect(container.textContent).not.toContain("apply reply lost");
+  await act(async () => host.receive!({ ...snapshot, type: "result", requestId: apply.requestId, data: { status: "error", error: "Apply failed" } }));
+  expect(container.textContent).toContain("Apply failed");
+  expect(button("Apply").disabled).toBe(false);
+});

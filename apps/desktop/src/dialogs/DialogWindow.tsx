@@ -73,8 +73,10 @@ function DialogWindowContent({ hostId }: { hostId: string }) {
   const pendingRequestId = useRef<string | undefined>(undefined);
   // A receipt (accepted/progress/terminal, or a cancel's accepted) proves
   // the send was delivered; a later rejection of that send is a lost reply
-  // and must not clobber the state the receipt established.
-  const acknowledgedRequestId = useRef<string | undefined>(undefined);
+  // and must not clobber the state the receipt established. A set, not one
+  // slot: an interrupted action and its cancel can both be acknowledged
+  // while both sends are still in flight.
+  const acknowledgedRequestIds = useRef(new Set<string>());
   // Receipt for an action interrupted by a cancel whose send is still in
   // flight: replayed if the cancel send fails and the dialog stays open.
   const interruptedReceipts = useRef<DialogMessage[]>([]);
@@ -184,7 +186,7 @@ function DialogWindowContent({ hostId }: { hostId: string }) {
         // failed cancel send.
         // An "accepted" for the cancel itself needs no action beyond
         // recording delivery, so a lost-reply rejection cannot undo it.
-        if (message.data.status === "accepted") acknowledgedRequestId.current = message.requestId;
+        if (message.data.status === "accepted") acknowledgedRequestIds.current.add(message.requestId);
         if (message.data.status === "error") {
           failCancellationRef.current?.(new Error(message.data.error ?? "Cancel failed"), pendingRequestId.current !== undefined);
         }
@@ -192,7 +194,10 @@ function DialogWindowContent({ hostId }: { hostId: string }) {
         // Receipt for an action interrupted by Cancel: ignored if the cancel
         // lands (window closes), replayed in order if its send fails. It
         // still proves the action send was delivered.
-        acknowledgedRequestId.current = message.requestId;
+        acknowledgedRequestIds.current.add(message.requestId);
+        // Delivery proven: an earlier lost-reply rejection of this send
+        // must not make failCancellation release busy over the replay.
+        interruptedSendFailed.current = false;
         interruptedReceipts.current.push(message);
       } else if (latest && (!cancellationRequested.current || message.requestId === cancellationRequestId.current) && (replayed ? sameDialogExceptRevision(message, latest) : sameDialog(message, latest)) && message.type === "result" && message.requestId === pendingRequestId.current) {
         // Replayed receipts were validated against the snapshot at queue
@@ -201,20 +206,20 @@ function DialogWindowContent({ hostId }: { hostId: string }) {
         // terminal receipt and strand busy. Identity (owner/tab/kind/
         // session) is still checked; only the revision is bypassed.
         if (message.data.status === "accepted") {
-          acknowledgedRequestId.current = message.requestId;
+          acknowledgedRequestIds.current.add(message.requestId);
           clearTimeout(actionTimer.current);
           deadlineFiredDuringCancel.current = false;
           setError(undefined);
           return;
         }
         if (message.data.status === "progress") {
-          acknowledgedRequestId.current = message.requestId;
+          acknowledgedRequestIds.current.add(message.requestId);
           setNotice(message.data.notice);
           return;
         }
         // Terminal receipt: free the slot so a duplicate receipt is ignored
         // and a lost-reply send rejection cannot clobber the settled state.
-        acknowledgedRequestId.current = message.requestId;
+        acknowledgedRequestIds.current.add(message.requestId);
         pendingRequestId.current = undefined;
         clearTimeout(actionTimer.current);
         deadlineFiredDuringCancel.current = false;
@@ -228,7 +233,7 @@ function DialogWindowContent({ hostId }: { hostId: string }) {
           cancellationRequestId.current = cancelId;
           startCancelDeadlineRef.current?.(false);
           void sendDialogMessage(hostId, { ...dialogEnvelope(latest), requestId: cancelId, type: "action", data: { action: "cancel" } }).catch(e => {
-            if (cancellationRequestId.current !== cancelId || acknowledgedRequestId.current === cancelId) return;
+            if (cancellationRequestId.current !== cancelId || acknowledgedRequestIds.current.has(cancelId)) return;
             clearTimeout(cancelTimer.current);
             cancellationRequested.current = false; cancellationRequestId.current = undefined; actionPending.current = false; setBusy(false);
             const raw = e instanceof Error ? e.message : String(e);
@@ -371,7 +376,7 @@ function DialogWindowContent({ hostId }: { hostId: string }) {
       startCancelDeadline(interrupted);
       void sendDialogMessage(hostId, { ...dialogEnvelope(snapshot), requestId, type: "action", data }).catch(e => {
         if (!interrupted && pendingRequestId.current !== requestId) return;
-        if (acknowledgedRequestId.current === requestId) return; // lost reply; receipt proved delivery
+        if (acknowledgedRequestIds.current.has(requestId)) return; // lost reply; receipt proved delivery
         failCancellation(e, interrupted, requestId);
       });
       return;
@@ -395,7 +400,7 @@ function DialogWindowContent({ hostId }: { hostId: string }) {
       cancellationRequestId.current = requestId;
       startCancelDeadline(interrupted);
       void sendDialogMessage(hostId, { ...dialogEnvelope(snapshot), requestId, type: "action", data })
-        .catch(e => { if (acknowledgedRequestId.current !== requestId) failCancellation(e, interrupted, requestId); });
+        .catch(e => { if (!acknowledgedRequestIds.current.has(requestId)) failCancellation(e, interrupted, requestId); });
       return;
     }
     if ((snapshot.dialogKind === "engineInstall" || snapshot.dialogKind === "toolInstall") && data.action === "cancelInstall") {
@@ -420,7 +425,7 @@ function DialogWindowContent({ hostId }: { hostId: string }) {
       if (pendingRequestId.current !== requestId) return;
       // A receipt already proved delivery; this rejection is a lost reply
       // and must not unlock the form or surface over the receipt's state.
-      if (acknowledgedRequestId.current === requestId) return;
+      if (acknowledgedRequestIds.current.has(requestId)) return;
       // No receipt will arrive for this action; if the interrupting cancel
       // also fails, failCancellation must release busy instead of waiting.
       if (cancellationRequested.current) { interruptedSendFailed.current = true; return; }
