@@ -3,6 +3,12 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CustomColorForm } from "./CustomColorForm";
+
+const native = vi.hoisted(() => ({ tauri: false, invoke: vi.fn() }));
+vi.mock("@tauri-apps/api/core", () => ({
+  isTauri: () => native.tauri,
+  invoke: (...args: unknown[]) => native.invoke(...args)
+}));
 import type { PickColorOutcome } from "./eyedropper";
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -284,6 +290,25 @@ describe("CustomColorForm eyedropper", () => {
     // Retry actually fires: the closing latch fully reset, not just disabled state.
     await act(async () => button("Cancel").click());
     expect(cancel).toHaveBeenCalledTimes(2);
+  });
+
+  it("default wiring: macOS and Linux invoke the native pick command", async () => {
+    native.tauri = true;
+    native.invoke.mockReset();
+    native.invoke.mockResolvedValue({ status: "picked", hex: "#336699" });
+    try {
+      for (const platform of ["macos", "linux"] as const) {
+        await render({ platform, pickColor: undefined });
+        await act(async () => button("Eyedropper").click());
+        expect(inputs()).toEqual(["#336699"]);
+      }
+      expect(native.invoke.mock.calls).toEqual([
+        ["pick_screen_color"],
+        ["pick_screen_color"]
+      ]);
+    } finally {
+      native.tauri = false;
+    }
   });
 
   it("hides the button when no picker exists on the platform", async () => {

@@ -420,20 +420,30 @@ async fn pick_linux(in_flight: PickInFlight) -> Result<PickColorResponse, PickCo
             // cleanup keeps the lock while that interaction may be live
             // and releases it once it has ended — never permanently.
             supervise_portal_cleanup(connection, request_path, Some(responses), in_flight, true);
-            return Err(failed("The desktop portal did not answer."));
+            return Err(failed(
+                "The desktop portal did not answer; wait before picking again.",
+            ));
         }
     };
     // A portal that ignores handle_token answers on a different Request
     // object than the one subscribed above. The portal spec's compatibility
     // fallback is to move the subscription to the returned handle and carry
-    // on; a Response fired before the new subscription lands (bounded at
-    // 10 s, picker live throughout) would be missed, which the hang guard
-    // below then bounds.
+    // on. A Response fired before the new subscription lands would be
+    // missed, so after subscribing we probe whether the Request object
+    // still exists: subscribe-then-probe ordering means a Response after
+    // the probe is queued on the stream, and one before it left no object
+    // — fail fast instead of locking the dialog for the 600 s hang guard
+    // on an interaction that already ended.
     let mut responses = if handle.as_str() == request_path {
         responses
     } else {
         match subscribe_portal_response(&connection, handle.as_str()).await {
-            Ok(stream) => stream,
+            Ok(stream) => {
+                if portal_request_gone(&connection, handle.as_str()).await {
+                    return Err(failed("The color pick ended without a color."));
+                }
+                stream
+            }
             Err(error) => {
                 supervise_portal_cleanup(
                     connection,
@@ -544,6 +554,36 @@ enum PortalClose {
     /// Close failed for a reason that may be transient; the picker may
     /// still be live.
     Failed,
+}
+
+/// Whether the Request object no longer exists (its Response already
+/// fired and was missed). Only a structured gone-class error proves it;
+/// any other probe outcome means "assume live" and the caller waits on
+/// the stream as usual.
+#[cfg(target_os = "linux")]
+async fn portal_request_gone(connection: &zbus::Connection, path: &str) -> bool {
+    use std::time::Duration;
+    let probe = async {
+        let request = zbus::Proxy::new(
+            connection,
+            "org.freedesktop.portal.Desktop",
+            path,
+            "org.freedesktop.DBus.Introspectable",
+        )
+        .await?;
+        request.call::<_, _, String>("Introspect", &()).await
+    };
+    match tokio::time::timeout(Duration::from_secs(2), probe).await {
+        Ok(Ok(_)) => false,
+        Ok(Err(error)) => match &error {
+            zbus::Error::MethodError(name, detail, _) => {
+                classify_portal_close_error(Some(name.as_str()), detail.as_deref())
+                    == PortalClose::Gone
+            }
+            _ => false,
+        },
+        Err(_) => false,
+    }
 }
 
 /// Best-effort `Request.Close` so an abandoned pick does not leave the

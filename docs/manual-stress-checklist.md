@@ -2004,9 +2004,11 @@ a first-class check, not an afterthought to the 1.2 pass above.
   cancellation; wlroots/Sway (xdg-desktop-portal-wlr) surfaces Esc as portal response 2,
   which shows the neutral "The color pick ended without a color." with the form unchanged
   (indistinguishable from a real failure, so it is never reported as a cancel); KDE
-  reports cancelled for any failed KWin reply. These two are protocol-level
-  exceptions to "failures distinct from cancellations" and need explicit
-  maintainer sign-off before merge, not silent acceptance. Verify the Esc
+  reports cancelled for any failed KWin reply. These two, the Windows
+  sub-300 ms Esc above, and the 900 s lease-stacking exception below are
+  protocol-level exceptions to "failures distinct from cancellations" /
+  "Esc unchanged" and need explicit maintainer sign-off before merge, not
+  silent acceptance. Verify the Esc
   wording on GNOME, KDE, and a wlroots compositor. On Windows, a webview runtime whose EyeDropper rejects instantly
   (WebView2 158) shows "could not be opened" as a failure, not a cancel; verify on the
   current runtime. On Windows with no webview EyeDropper, no Eyedropper
@@ -2051,8 +2053,9 @@ a first-class check, not an afterthought to the 1.2 pass above.
   Eyedropper pick activates the portal and picks normally instead of failing; with no portal
   installed at all, the failure message names the portal error and the form stays unchanged.
   (Fault-injected, Windows: a lock acquire that hangs or whose reply is lost after the host
-  granted it fails within about 2 s with "could not start in time" or the invoke error, the
-  form unlocks, and the next pick is not blocked by a leaked lease.)
+  granted it fails within about 2 s (about 4 s worst case if the separately
+  bounded release hangs on the same wedged IPC) with "could not start in time"
+  or the invoke error, the form unlocks, and the next pick is not blocked by a leaked lease.)
 
 ## Preferences > Keyboard
 

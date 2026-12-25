@@ -139,6 +139,34 @@ describe("core capability grants", () => {
       expect(handlers).toContain(`color_picker::${command},`);
       expect(build).toContain(`"${command}",`);
     }
+    // No inline capability in any tauri*.conf.json may grant/deny these
+    // (the capabilities/ scan above cannot see inline grants).
+    const tauriDir = new URL("../src-tauri/", import.meta.url);
+    for (const name of readdirSync(tauriDir).filter(name => /^tauri(\..+)?\.conf\.json$/.test(name))) {
+      const text = readFileSync(new URL(name, tauriDir), "utf8");
+      for (const command of ["pick-screen-color", "acquire-color-pick-lock", "release-color-pick-lock"]) {
+        expect(text, name).not.toContain(command);
+      }
+    }
+    // The window pattern must stay tied to the generated dialog label:
+    // dialog_windows.rs builds `dialog-main-{dialog_kind}-{slot}` and the
+    // Custom Color kind is `customColor`; a kind rename must fail here,
+    // not ACL-deny every pick at runtime.
+    const dialogWindows = readFileSync(new URL("../src-tauri/src/dialog_windows.rs", import.meta.url), "utf8");
+    expect(dialogWindows).toContain('format!("dialog-main-{}-{}", message.dialog_kind, registry.next_slot)');
+    expect(dialogWindows).toContain('"customColor" => Ok(DialogKindSpec {');
+    // Native ordering pin: activate, then subscribe, then PickColor — a
+    // reorder reintroduces the fast-answer / NameHasNoOwner races with
+    // every behavioral test still green.
+    const activateAt = picker.indexOf("activate_portal(&connection).await?;");
+    const subscribeAt = picker.indexOf("subscribe_portal_response(&connection, &request_path).await?;");
+    const pickAt = picker.indexOf('portal.call("PickColor"');
+    expect(activateAt).toBeGreaterThanOrEqual(0);
+    expect(subscribeAt).toBeGreaterThan(activateAt);
+    expect(pickAt).toBeGreaterThan(subscribeAt);
+    // Windows lock owner format must pair acquire/release exactly, or the
+    // lease leaks for its full 900 s expiry with tests green.
+    expect(picker.match(/format!\("\{\}:\{token\}", window\.label\(\)\)/g)).toHaveLength(2);
   });
 
   it("pins perf recording grants and restricts completion forwarding to main and shared dialogs", () => {
