@@ -12,7 +12,7 @@
 //! message on error. One backend cannot keep that distinction: KDE's portal
 //! backend reports any failed KWin reply as cancelled, so a failure there
 //! looks like an Esc. That and the other protocol-level exceptions (wlroots
-//! response 2, Windows sub-300 ms Esc, 900 s lease stacking, a Response
+//! response 2, Windows sub-300 ms Esc, 900 s lease / supervised-cleanup-bound stacking, a Response
 //! missed before the handle-token resubscribe) are listed in the manual
 //! checklist's sign-off item; maintainer sign-off is pending for all.
 
@@ -380,11 +380,17 @@ async fn pick_linux(in_flight: PickInFlight) -> Result<PickColorResponse, PickCo
     let request_path = format!("/org/freedesktop/portal/desktop/request/{sender}/{token}");
     // Every portal round-trip is bounded: zbus has no default reply timeout,
     // and an unbounded wait here locks the dialog with Cancel disabled.
+    // Activation gets its own 30 s bound, as wide as the PickColor call's:
+    // a cold portal start can take most of the bus activation timeout
+    // (~25 s), and squeezing it into the 10 s setup bound below would fail
+    // first picks on slow sessions that the call itself would have survived.
+    tokio::time::timeout(Duration::from_secs(30), activate_portal(&connection))
+        .await
+        .map_err(|_| failed("The desktop portal did not answer."))?
+        .map_err(|error| failed(format!("The desktop portal is unavailable: {error}")))?;
     let setup = async {
-        // Activate before subscribing: the subscription alone never starts
-        // the portal (see `activate_portal`), but it must still land before
-        // the PickColor call below so a fast answer cannot race past us.
-        activate_portal(&connection).await?;
+        // Subscribe before the PickColor call below so a fast answer cannot
+        // race past us.
         let responses = subscribe_portal_response(&connection, &request_path).await?;
         let portal = Proxy::new(
             &connection,
@@ -503,17 +509,18 @@ fn portal_message_outcome(message: &zbus::Message) -> Result<PickColorResponse, 
     portal_outcome(response, &results)
 }
 
-/// Start the portal frontend if it is not running yet. Subscribing to the
-/// Response signal is an AddMatch on the bus daemon, not a call addressed
-/// to the portal, so it never triggers D-Bus activation: in a minimal
-/// wlroots session where xdg-desktop-portal is activatable but not yet
-/// running, the match rule's sender name has no owner and subscribing
-/// fails with NameHasNoOwner even though a PickColor call would have
-/// activated the portal and worked. `StartServiceByName` on
-/// `org.freedesktop.DBus` is the explicit activation request; it answers
-/// once the name is owned (started, or already running), and fails
-/// diagnosably (e.g. ServiceUnknown) when no portal is installed at all.
-/// Bounded by the caller's setup timeout, like every portal round-trip.
+/// Start the portal frontend if it is not running yet. The PickColor call
+/// would activate it on its own, and zbus's signal subscription tolerates
+/// an unowned sender name, so this step is not load-bearing for either.
+/// It earns its place two ways: the name's owner is pinned deterministically
+/// before subscribing (no reliance on the stream's NameOwnerChanged
+/// tracking to bind the match rule to the right unique name), and a
+/// session with no portal installed fails fast and diagnosably
+/// (ServiceUnknown) instead of at the PickColor call. `StartServiceByName`
+/// on `org.freedesktop.DBus` is the explicit activation request; it answers
+/// once the name is owned (started, or already running). The caller bounds
+/// it at 30 s, matching the PickColor call, since a cold start can take
+/// most of the bus activation timeout.
 #[cfg(target_os = "linux")]
 async fn activate_portal(connection: &zbus::Connection) -> Result<(), String> {
     let bus = zbus::fdo::DBusProxy::new(connection)
@@ -531,8 +538,8 @@ async fn activate_portal(connection: &zbus::Connection) -> Result<(), String> {
 
 /// Subscribe to a Request object's Response signal, bounded like every
 /// other portal round-trip. The error is carried, not swallowed: a
-/// NameHasNoOwner here (portal died between activation and subscribe) or
-/// a timeout is exactly what the dialog's failure message should name.
+/// failure here (e.g. the portal died between activation and subscribe)
+/// or a timeout is exactly what the dialog's failure message should name.
 #[cfg(target_os = "linux")]
 async fn subscribe_portal_response(
     connection: &zbus::Connection,

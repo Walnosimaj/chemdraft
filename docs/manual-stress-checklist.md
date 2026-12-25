@@ -2005,7 +2005,7 @@ a first-class check, not an afterthought to the 1.2 pass above.
   which shows the neutral "The color pick ended without a color." with the form unchanged
   (indistinguishable from a real failure, so it is never reported as a cancel); KDE
   reports cancelled for any failed KWin reply. These two, the Windows
-  sub-300 ms Esc above, the 900 s lease-stacking exception below, and a
+  sub-300 ms Esc above, the 900 s lease / supervised-cleanup-bound stacking exception below, and a
   Response missed before the handle-token resubscribe (next paragraph) are
   protocol-level exceptions to "failures distinct from cancellations" /
   "Esc unchanged" and need explicit maintainer sign-off before merge, not
@@ -2024,17 +2024,21 @@ a first-class check, not an afterthought to the 1.2 pass above.
   already in progress instead of picking again. Bounded exception on every platform:
   after the 900 s lease a still-live abandoned picker can be stacked on, so a dead
   holder never disables picking until restart. On Linux the clocks stack: up
-  to ~62 s of bounded stages (bus, setup, PickColor call, resubscribe, probe)
-  can precede the 600 s response wait, so the outcome can land ~662 s from the
-  click; supervision then runs up to 600 s from that timeout, but the 900 s
-  lease (from acquire, i.e. from the click) expires first — stacking becomes
-  possible at 900 s even while supervision continues, and "already in
-  progress" is correct only before 900 s. The lock is held until the portal
-  request closes, its answer arrives, or the 900 s lease expires, whichever
-  comes first. If closing fails (600 s response timeout, 30 s
-  call timeout, or a failed re-subscribe), supervised cleanup retries the close
-  and watches for the answer, holding "already in progress" meanwhile (bounded
-  by the lease, never until app restart). A portal that
+  to ~92 s of bounded stages (bus, portal activation, setup, PickColor call,
+  resubscribe, probe) can precede the 600 s response wait, so the outcome can
+  land ~692 s from the click; supervision then runs up to 600 s from that
+  timeout, but the 900 s lease (from acquire, i.e. from the click) expires
+  first — stacking becomes possible at 900 s even while supervision
+  continues, and "already in progress" is correct only before 900 s. The
+  lock is held until the portal request closes, its answer arrives, the
+  supervision bound, or the 900 s lease expires, whichever comes first. If
+  closing fails (600 s response timeout, 30 s call timeout, or a failed
+  re-subscribe), supervised cleanup retries the close and watches for the
+  answer, holding "already in progress" meanwhile — but only until its own
+  600 s bound, which on the call-timeout and failed-re-subscribe paths lands
+  ~680 s / ~690 s from the click, before the lease: stacking on a
+  possibly-live late picker becomes possible then, not at 900 s (the
+  sign-off exception above covers both bounds; never until app restart). A portal that
   ignores the handle token is followed to its returned request handle; a
   Response fired before that resubscribe lands is lost and surfaces as the
   neutral "ended without a color" failure (sign-off item above), while one
@@ -2048,7 +2052,7 @@ a first-class check, not an afterthought to the 1.2 pass above.
   picker failure on macOS and Windows too (not just Linux):
   each shows its message in the dialog, distinct from an Esc cancel. (Fault-injection
   items above — portal-close failure, Cancel/Close send failure, forced picker failure,
-  600 s timeouts (and the frontend's 720 s native-invoke bound), the 900 s lease-stacking exception, and the portal handle-token
+  600 s timeouts (and the frontend's 720 s native-invoke bound), the 900 s lease / supervised-cleanup-bound stacking exception, and the portal handle-token
   fallback — need a shortened-timeout/fault-injected build or a stopped portal;
   they are not reachable from the stock UI.) Also spot-check the shared cancel paths
   this slice touched: Skip tour during a pending tour command, Cancel during a pending

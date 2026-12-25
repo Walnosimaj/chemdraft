@@ -156,9 +156,13 @@ describe("core capability grants", () => {
     expect(dialogWindows).toContain('format!("dialog-main-{}-{}", message.dialog_kind, registry.next_slot)');
     expect(dialogWindows).toContain('"customColor" => Ok(DialogKindSpec {');
     // Native ordering pin: activate, then subscribe, then PickColor — a
-    // reorder reintroduces the fast-answer / NameHasNoOwner races with
-    // every behavioral test still green.
-    const activateAt = picker.indexOf("activate_portal(&connection).await?;");
+    // reorder reintroduces the fast-answer race with every behavioral test
+    // still green. Activation keeps its own 30 s bound (cold portal start
+    // can take most of the bus activation timeout); squeezing it into the
+    // 10 s setup bound fails first picks on slow sessions.
+    const activateAt = picker.indexOf(
+      "tokio::time::timeout(Duration::from_secs(30), activate_portal(&connection))"
+    );
     const subscribeAt = picker.indexOf("subscribe_portal_response(&connection, &request_path).await?;");
     const pickAt = picker.indexOf('portal.call("PickColor"');
     expect(activateAt).toBeGreaterThanOrEqual(0);

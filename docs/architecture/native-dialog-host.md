@@ -716,7 +716,7 @@ and on Windows an `AbortError` within 300 ms is treated as a failure (the WebVie
 instant-rejection discrimination), so a genuine sub-300 ms Esc shows "could not be opened"
 with the form unchanged; and a portal that ignores the handle token can lose
 a Response fired before the resubscribe to its returned handle, surfacing that
-pick/Esc as the neutral failure. These exceptions and the 900 s lease-stacking
+pick/Esc as the neutral failure. These exceptions and the 900 s lease / supervised-cleanup-bound stacking
 bound below need explicit maintainer sign-off before merge (manual checklist);
 they are not settled design. Two dedicated capabilities, granted only to
 `dialog-main-customColor-*` windows, carry this: `color-picker` (macOS and Linux,
