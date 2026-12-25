@@ -874,3 +874,33 @@ it("late rejection from a superseded action does not clobber its successor", asy
   expect(container.textContent).toContain("Second failed");
   expect(button("Apply").disabled).toBe(false);
 });
+
+it("lost-reply rejection after an applied receipt does not unlock or error the form", async () => {
+  const button = (text: string) => [...container.querySelectorAll<HTMLButtonElement>("button")].find(b => b.textContent === text)!;
+  let rejectSend!: (e: Error) => void;
+  host.send.mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectSend = reject; }));
+  await act(async () => button("Apply").click());
+  const action = host.send.mock.calls.at(-1)![1] as DialogMessage;
+  await act(async () => host.receive!({ ...snapshot, type: "result", requestId: action.requestId, data: { status: "applied" } }));
+  expect(button("Apply").disabled).toBe(true);
+  await act(async () => rejectSend(new Error("reply lost")));
+  // Applied receipt settled it; the form stays locked pending destruction.
+  expect(button("Apply").disabled).toBe(true);
+  expect(container.textContent).not.toContain("reply lost");
+});
+
+it("lost-reply rejection after a progress receipt keeps the action pending", async () => {
+  const button = (text: string) => [...container.querySelectorAll<HTMLButtonElement>("button")].find(b => b.textContent === text)!;
+  let rejectSend!: (e: Error) => void;
+  host.send.mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectSend = reject; }));
+  await act(async () => button("Apply").click());
+  const action = host.send.mock.calls.at(-1)![1] as DialogMessage;
+  await act(async () => host.receive!({ ...snapshot, type: "result", requestId: action.requestId, data: { status: "progress", notice: "Working" } }));
+  await act(async () => rejectSend(new Error("reply lost")));
+  expect(button("Apply").disabled).toBe(true);
+  expect(container.textContent).not.toContain("reply lost");
+  // The terminal receipt still lands and releases the form.
+  await act(async () => host.receive!({ ...snapshot, type: "result", requestId: action.requestId, data: { status: "error", error: "Apply failed" } }));
+  expect(container.textContent).toContain("Apply failed");
+  expect(button("Apply").disabled).toBe(false);
+});
