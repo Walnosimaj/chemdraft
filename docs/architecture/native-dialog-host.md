@@ -714,7 +714,11 @@ shown with the neutral "The color pick ended without a color." wording and never
 KDE reports cancelled for any failed KWin reply, so that failure does masquerade as a cancel;
 and on Windows an `AbortError` within 300 ms is treated as a failure (the WebView2 158
 instant-rejection discrimination), so a genuine sub-300 ms Esc shows "could not be opened"
-with the form unchanged. Two dedicated capabilities, granted only to
+with the form unchanged; and a portal that ignores the handle token can lose
+a Response fired before the resubscribe to its returned handle, surfacing that
+pick/Esc as the neutral failure. These exceptions and the 900 s lease-stacking
+bound below need explicit maintainer sign-off before merge (manual checklist);
+they are not settled design. Two dedicated capabilities, granted only to
 `dialog-main-customColor-*` windows, carry this: `color-picker` (macOS and Linux,
 `allow-pick-screen-color`) for the native command, and `color-picker-lock` (Windows,
 `allow-acquire-color-pick-lock` / `allow-release-color-pick-lock`) for the app-wide host lock

@@ -149,8 +149,9 @@ export function CustomColorForm({ initial, onSubmit, onCancel, onClear, onReady,
             if (!mounted.current) return;
             setPicking(false);
             // A pick goes straight into the form; Esc (cancelled) leaves it
-            // untouched; a failure is shown as one (the KDE portal backend
-            // is the documented exception: it reports failures as cancels).
+            // untouched; a failure is shown as one (protocol exceptions
+            // where a backend cannot distinguish them are listed in the
+            // manual checklist's sign-off item).
             if (outcome.status === "picked") {
               applyValues(valuesFor(modeAtPick, outcome.hex));
               setPickNotice(`Picked ${outcome.hex}.`);

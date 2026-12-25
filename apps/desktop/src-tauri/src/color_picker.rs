@@ -11,7 +11,10 @@
 //! failure: the frontend leaves the form unchanged on Cancelled and shows the
 //! message on error. One backend cannot keep that distinction: KDE's portal
 //! backend reports any failed KWin reply as cancelled, so a failure there
-//! looks like an Esc (documented exception, maintainer sign-off pending).
+//! looks like an Esc. That and the other protocol-level exceptions (wlroots
+//! response 2, Windows sub-300 ms Esc, 900 s lease stacking, a Response
+//! missed before the handle-token resubscribe) are listed in the manual
+//! checklist's sign-off item; maintainer sign-off is pending for all.
 
 use serde::Serialize;
 #[cfg(target_os = "macos")]
@@ -347,7 +350,7 @@ async fn pick_linux(in_flight: PickInFlight) -> Result<PickColorResponse, PickCo
     use futures_lite::StreamExt;
     use std::collections::HashMap;
     use std::time::Duration;
-    use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
+    use zbus::zvariant::{OwnedObjectPath, Value};
     use zbus::{Connection, Proxy};
 
     // The portal spec asks for a handle_token that is unique and not
@@ -428,19 +431,26 @@ async fn pick_linux(in_flight: PickInFlight) -> Result<PickColorResponse, PickCo
     // A portal that ignores handle_token answers on a different Request
     // object than the one subscribed above. The portal spec's compatibility
     // fallback is to move the subscription to the returned handle and carry
-    // on. A Response fired before the new subscription lands would be
-    // missed, so after subscribing we probe whether the Request object
-    // still exists: subscribe-then-probe ordering means a Response after
-    // the probe is queued on the stream, and one before it left no object
-    // — fail fast instead of locking the dialog for the 600 s hang guard
-    // on an interaction that already ended.
+    // on. A Response fired before the new subscription lands is missed
+    // for good (sign-off exception: that pick/Esc surfaces as the neutral
+    // failure below), so after subscribing we probe whether the Request
+    // object still exists and fail fast instead of locking the dialog
+    // for the 600 s hang guard on an interaction that already ended. A
+    // Response fired after subscribing but during the probe is queued on
+    // the stream even though the object is then gone, so the gone path
+    // drains the stream briefly and honours a queued outcome first.
     let mut responses = if handle.as_str() == request_path {
         responses
     } else {
         match subscribe_portal_response(&connection, handle.as_str()).await {
-            Ok(stream) => {
+            Ok(mut stream) => {
                 if portal_request_gone(&connection, handle.as_str()).await {
-                    return Err(failed("The color pick ended without a color."));
+                    return match tokio::time::timeout(Duration::from_millis(250), stream.next())
+                        .await
+                    {
+                        Ok(Some(message)) => portal_message_outcome(&message),
+                        _ => Err(failed("The color pick ended without a color.")),
+                    };
                 }
                 stream
             }
@@ -476,6 +486,14 @@ async fn pick_linux(in_flight: PickInFlight) -> Result<PickColorResponse, PickCo
             ));
         }
     };
+    portal_message_outcome(&message)
+}
+
+/// Deserialize a portal Response signal and map it to the pick outcome.
+#[cfg(target_os = "linux")]
+fn portal_message_outcome(message: &zbus::Message) -> Result<PickColorResponse, PickColorError> {
+    use std::collections::HashMap;
+    use zbus::zvariant::OwnedValue;
     let (response, results): (u32, HashMap<String, OwnedValue>) =
         message.body().deserialize().map_err(|error| {
             failed(format!(
@@ -571,7 +589,17 @@ async fn portal_request_gone(connection: &zbus::Connection, path: &str) -> bool 
             "org.freedesktop.DBus.Introspectable",
         )
         .await?;
-        request.call::<_, _, String>("Introspect", &()).await
+        // NoAutoStart: a dead portal must report gone, not be reactivated
+        // by the probe (activation could outlast the probe bound and
+        // read as false-live).
+        request
+            .call_with_flags::<_, _, String>(
+                "Introspect",
+                zbus::proxy::MethodFlags::NoAutoStart.into(),
+                &(),
+            )
+            .await
+            .map(|reply| reply.unwrap_or_default())
     };
     match tokio::time::timeout(Duration::from_secs(2), probe).await {
         Ok(Ok(_)) => false,
@@ -599,7 +627,12 @@ async fn close_portal_request(connection: &zbus::Connection, path: &str) -> Port
             "org.freedesktop.portal.Request",
         )
         .await?;
-        request.call::<_, _, ()>("Close", &()).await
+        // NoAutoStart: reactivating a dead portal just to close a request
+        // it no longer owns is pure side effect; gone-class is the answer.
+        request
+            .call_with_flags::<_, _, ()>("Close", zbus::proxy::MethodFlags::NoAutoStart.into(), &())
+            .await
+            .map(|_| ())
     };
     match tokio::time::timeout(Duration::from_secs(2), close).await {
         Ok(Ok(())) => PortalClose::Closed,

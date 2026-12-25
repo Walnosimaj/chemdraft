@@ -2005,7 +2005,8 @@ a first-class check, not an afterthought to the 1.2 pass above.
   which shows the neutral "The color pick ended without a color." with the form unchanged
   (indistinguishable from a real failure, so it is never reported as a cancel); KDE
   reports cancelled for any failed KWin reply. These two, the Windows
-  sub-300 ms Esc above, and the 900 s lease-stacking exception below are
+  sub-300 ms Esc above, the 900 s lease-stacking exception below, and a
+  Response missed before the handle-token resubscribe (next paragraph) are
   protocol-level exceptions to "failures distinct from cancellations" /
   "Esc unchanged" and need explicit maintainer sign-off before merge, not
   silent acceptance. Verify the Esc
@@ -2022,16 +2023,22 @@ a first-class check, not an afterthought to the 1.2 pass above.
   the wait, it does not release the pick — so the reopened dialog reports a pick is
   already in progress instead of picking again. Bounded exception on every platform:
   after the 900 s lease a still-live abandoned picker can be stacked on, so a dead
-  holder never disables picking until restart. On Linux the outcome resolves when
-  the portal answers or at the 600 s timeout; the lock is then held until the
-  portal request closes, its answer arrives, or the supervision/lease bound is
-  reached, whichever comes first. If closing fails (600 s response timeout, 30 s
+  holder never disables picking until restart. On Linux the clocks stack: up
+  to ~62 s of bounded stages (bus, setup, PickColor call, resubscribe, probe)
+  can precede the 600 s response wait, so the outcome can land ~662 s from the
+  click; supervision then runs up to 600 s from that timeout, but the 900 s
+  lease (from acquire, i.e. from the click) expires first — stacking becomes
+  possible at 900 s even while supervision continues, and "already in
+  progress" is correct only before 900 s. The lock is held until the portal
+  request closes, its answer arrives, or the 900 s lease expires, whichever
+  comes first. If closing fails (600 s response timeout, 30 s
   call timeout, or a failed re-subscribe), supervised cleanup retries the close
-  and watches for the answer, holding "already in progress" meanwhile (bounded,
-  never until app restart; correct in-progress behavior between 600 s and the
-  bound is not a failure). A portal that
-  ignores the handle token is followed to its returned request handle instead of
-  failing. On Windows the app-wide host lock (not the per-dialog guard) is what makes
+  and watches for the answer, holding "already in progress" meanwhile (bounded
+  by the lease, never until app restart). A portal that
+  ignores the handle token is followed to its returned request handle; a
+  Response fired before that resubscribe lands is lost and surfaces as the
+  neutral "ended without a color" failure (sign-off item above), while one
+  fired during the existence probe is still honoured. On Windows the app-wide host lock (not the per-dialog guard) is what makes
   the second dialog report "already in progress"; verify with two real dialog windows. If a Cancel/Close send
   itself fails, the error shows in the dialog and Cancel works again (retry closes);
   Eyedropper re-enables once any action the cancel interrupted has settled. With a pick

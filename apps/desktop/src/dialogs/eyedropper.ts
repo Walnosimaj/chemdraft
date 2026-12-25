@@ -13,8 +13,9 @@ import type { DialogPlatform } from "./dialogProtocol";
  * from an Esc (cancelled: leave the form unchanged) and from a real failure
  * (failed: show the message). Failures are not reported as cancellations,
  * except where a platform backend cannot tell them apart (KDE's portal
- * backend reports a failed KWin reply as cancelled; see the manual
- * checklist's sign-off item).
+ * backend reports a failed KWin reply as cancelled, wlroots surfaces Esc
+ * as a neutral failure, a sub-300 ms Windows Esc reads as a failure; see
+ * the manual checklist's sign-off item for the full list).
  */
 export type PickColorOutcome =
   | { status: "picked"; hex: string }

@@ -311,6 +311,33 @@ describe("CustomColorForm eyedropper", () => {
     }
   });
 
+  it("default wiring: windows takes and releases the host lock by token", async () => {
+    native.tauri = true;
+    native.invoke.mockReset();
+    native.invoke.mockResolvedValue(undefined);
+    class FakeEyeDropper {
+      async open() { return { sRGBHex: "#336699" }; }
+    }
+    vi.stubGlobal("EyeDropper", FakeEyeDropper);
+    try {
+      await render({ platform: "windows", pickColor: undefined });
+      await act(async () => button("Eyedropper").click());
+      expect(inputs()).toEqual(["#336699"]);
+      // Default invoke forwarding must carry the same {token} to acquire
+      // and release, or the lease leaks to its 900 s expiry.
+      expect(native.invoke.mock.calls).toHaveLength(2);
+      const [[acquire, acquireArgs], [release, releaseArgs]] = native.invoke.mock.calls;
+      expect(acquire).toBe("acquire_color_pick_lock");
+      expect(release).toBe("release_color_pick_lock");
+      expect(typeof acquireArgs.token).toBe("string");
+      expect(acquireArgs.token.length).toBeGreaterThan(0);
+      expect(releaseArgs).toEqual(acquireArgs);
+    } finally {
+      native.tauri = false;
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("hides the button when no picker exists on the platform", async () => {
     // No injected pickColor: Windows without a web EyeDropper (jsdom has
     // none) and macOS outside Tauri both get no button, form unchanged.
