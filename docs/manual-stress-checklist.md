@@ -2039,7 +2039,7 @@ a first-class check, not an afterthought to the 1.2 pass above.
   picker failure on macOS and Windows too (not just Linux):
   each shows its message in the dialog, distinct from an Esc cancel. (Fault-injection
   items above — portal-close failure, Cancel/Close send failure, forced picker failure,
-  600 s timeouts, the 900 s lease-stacking exception, and the portal handle-token
+  600 s timeouts (and the frontend's 660 s native-invoke bound), the 900 s lease-stacking exception, and the portal handle-token
   fallback — need a shortened-timeout/fault-injected build or a stopped portal;
   they are not reachable from the stock UI.) Also spot-check the shared cancel paths
   this slice touched: Skip tour during a pending tour command, Cancel during a pending

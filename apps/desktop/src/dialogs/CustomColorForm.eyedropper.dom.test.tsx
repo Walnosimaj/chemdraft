@@ -84,6 +84,22 @@ describe("CustomColorForm eyedropper", () => {
     expect(inputs()).toEqual(["66.7", "33.3", "0", "40"]);
   });
 
+  it("same-task mode change then pick applies in the new mode", async () => {
+    // Synthetic dispatch in one task: the mode change queues its update
+    // and the click handler is still the pre-change render's closure.
+    // The pick must land under the new mode's labels, not corrupt the
+    // form with a 1-element Hex value under Red/Green/Blue.
+    await render();
+    const select = element.querySelector("select")!;
+    await act(async () => {
+      select.value = "RGB";
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+      button("Eyedropper").dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    expect(select.value).toBe("RGB");
+    expect(inputs()).toEqual(["51", "102", "153"]);
+  });
+
   it("locks the form while picking, swallows Esc/Cmd+W, and survives a rejecting picker", async () => {
     const cancel = vi.fn();
     const submit = vi.fn();

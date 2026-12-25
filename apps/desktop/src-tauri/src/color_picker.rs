@@ -9,7 +9,9 @@
 //!
 //! Cancellation (Esc in the system picker) is a normal outcome, distinct from
 //! failure: the frontend leaves the form unchanged on Cancelled and shows the
-//! message on error.
+//! message on error. One backend cannot keep that distinction: KDE's portal
+//! backend reports any failed KWin reply as cancelled, so a failure there
+//! looks like an Esc (documented exception, maintainer sign-off pending).
 
 use serde::Serialize;
 #[cfg(target_os = "macos")]
@@ -69,7 +71,44 @@ struct PickLease {
     acquired: std::time::Instant,
 }
 
-static PICK_LOCK: std::sync::Mutex<Option<PickLease>> = std::sync::Mutex::new(None);
+/// Lease state, split from the global so tests can drive expiry with an
+/// injected clock instead of waiting out (or racing) the real lease.
+struct PickLockState {
+    lease: Option<PickLease>,
+}
+
+impl PickLockState {
+    fn acquire_at(&mut self, owner: &str, now: std::time::Instant) -> bool {
+        if let Some(lease) = self.lease.as_ref() {
+            // A lease younger than PICK_LEASE blocks; at or past it, the
+            // holder is presumed dead and the next pick steals the slot.
+            // checked_duration_since: a clock reading before acquisition
+            // (never in production) counts as still-held, not expired.
+            match now.checked_duration_since(lease.acquired) {
+                Some(age) if age >= PICK_LEASE => {}
+                _ => return false,
+            }
+        }
+        self.lease = Some(PickLease {
+            owner: owner.to_string(),
+            acquired: now,
+        });
+        true
+    }
+
+    fn release(&mut self, owner: &str) {
+        if self
+            .lease
+            .as_ref()
+            .is_some_and(|lease| lease.owner == owner)
+        {
+            self.lease = None;
+        }
+    }
+}
+
+static PICK_LOCK: std::sync::Mutex<PickLockState> =
+    std::sync::Mutex::new(PickLockState { lease: None });
 
 struct PickInFlight {
     owner: String,
@@ -77,20 +116,18 @@ struct PickInFlight {
 
 impl PickInFlight {
     fn acquire(owner: String) -> Option<Self> {
-        // Recover a poisoned mutex: the slot is a plain Option<lease>, sound
+        // Recover a poisoned mutex: the slot is a plain lease state, sound
         // after any panic, and treating poison as "busy" would disable
         // picking until restart — what the lease exists to prevent.
         let mut slot = PICK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(lease) = slot.as_ref() {
-            if lease.acquired.elapsed() < PICK_LEASE {
-                return None;
-            }
+        // Construct the guard only on success: an eagerly built guard
+        // dropped on the busy path would re-lock this mutex in Drop and
+        // deadlock the caller.
+        if slot.acquire_at(&owner, std::time::Instant::now()) {
+            Some(Self { owner })
+        } else {
+            None
         }
-        *slot = Some(PickLease {
-            owner: owner.clone(),
-            acquired: std::time::Instant::now(),
-        });
-        Some(Self { owner })
     }
 }
 
@@ -104,9 +141,7 @@ impl Drop for PickInFlight {
 /// newer pick that stole its expired lease.
 fn release_pick_lock(owner: &str) {
     let mut slot = PICK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    if slot.as_ref().is_some_and(|lease| lease.owner == owner) {
-        *slot = None;
-    }
+    slot.release(owner);
 }
 
 /// Unique owner per native pick: a stale holder whose lease expired must
@@ -733,6 +768,29 @@ mod tests {
         assert!(PickInFlight::acquire("dialog-b".to_string()).is_none());
         drop(first);
         assert!(PickInFlight::acquire("dialog-b".to_string()).is_some());
+    }
+
+    #[test]
+    fn lease_expiry_lets_the_next_pick_steal_the_slot() {
+        // Injected clock on a local state: no waiting out 900 s, and no
+        // racing the global lock other tests use. Pins the boundary so a
+        // regression dropping expiry (dead holder disables picking until
+        // restart) cannot stay green.
+        let start = std::time::Instant::now();
+        let mut state = PickLockState { lease: None };
+        assert!(state.acquire_at("dialog-a", start));
+        // Still held just before expiry; a stale release frees nothing.
+        let before = start + PICK_LEASE - std::time::Duration::from_secs(1);
+        assert!(!state.acquire_at("dialog-b", before));
+        state.release("dialog-b");
+        assert!(!state.acquire_at("dialog-b", before));
+        // At expiry the next pick steals; the stale holder's later
+        // release must not free the newer lease.
+        assert!(state.acquire_at("dialog-b", start + PICK_LEASE));
+        state.release("dialog-a");
+        assert!(!state.acquire_at("dialog-c", start + PICK_LEASE));
+        state.release("dialog-b");
+        assert!(state.acquire_at("dialog-c", start + PICK_LEASE));
     }
 
     #[cfg(target_os = "linux")]

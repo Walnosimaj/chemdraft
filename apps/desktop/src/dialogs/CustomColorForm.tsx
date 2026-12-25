@@ -20,6 +20,10 @@ export function CustomColorForm({ initial, onSubmit, onCancel, onClear, onReady,
   const submitting = useRef(false);
   const composing = useRef(false);
   const [mode, setMode] = useState<Mode>("Hex");
+  // Synchronous mirror: same-task dispatch can launch a pick from the
+  // pre-change render's closure after a mode change queued its update, so
+  // the pick must read the mode the form is actually switching to.
+  const modeRef = useRef<Mode>("Hex");
   const [values, setValues] = useState([initial.color ?? "#111111"]);
   const [picking, setPicking] = useState(false);
   // Once cancel is requested the host is closing this dialog; a pick
@@ -105,7 +109,7 @@ export function CustomColorForm({ initial, onSubmit, onCancel, onClear, onReady,
         // change mid-pick would strand the picked values under wrong labels.
         if (pickingRef.current || closingRef.current || submitting.current || busy) return;
         if (!parsed.ok) return;
-        const next = event.target.value as Mode; setMode(next); setValues(valuesFor(next, parsed.hex));
+        const next = event.target.value as Mode; modeRef.current = next; setMode(next); setValues(valuesFor(next, parsed.hex));
         setPickNotice(null); setPickError(null);
       }}>{(["Hex", "RGB", "CMYK"] as const).map(value => <option key={value}>{value}</option>)}</select></label>
       <div className="cd-page-size-fields">{labels.map((label, index) => <label key={label}>{label}<input type="text" inputMode={mode === "Hex" ? "text" : "decimal"}
@@ -119,7 +123,7 @@ export function CustomColorForm({ initial, onSubmit, onCancel, onClear, onReady,
       {showPicker && <button ref={pickerButton} type="button" disabled={busy || picking || closing} aria-busy={picking} onClick={() => {
         if (busy || pickingRef.current || closing || closingRef.current || submitting.current) return;
         pickingRef.current = true; setPicking(true); setPickError(null); setPickNotice("Picking a color…");
-        const modeAtPick = mode;
+        const modeAtPick = modeRef.current;
         const abort = new AbortController();
         pickAbort.current = abort;
         // Promise.resolve().then(...) so even a synchronous throw from the
@@ -133,7 +137,8 @@ export function CustomColorForm({ initial, onSubmit, onCancel, onClear, onReady,
             if (!mounted.current) return;
             setPicking(false);
             // A pick goes straight into the form; Esc (cancelled) leaves it
-            // untouched; a failure is shown, never mistaken for a cancel.
+            // untouched; a failure is shown as one (the KDE portal backend
+            // is the documented exception: it reports failures as cancels).
             if (outcome.status === "picked") {
               setValues(valuesFor(modeAtPick, outcome.hex));
               setPickNotice(`Picked ${outcome.hex}.`);

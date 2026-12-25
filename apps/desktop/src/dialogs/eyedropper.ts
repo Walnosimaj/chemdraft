@@ -11,7 +11,10 @@ import type { DialogPlatform } from "./dialogProtocol";
  *
  * Every path resolves to the same outcome shape so the form can tell a pick
  * from an Esc (cancelled: leave the form unchanged) and from a real failure
- * (failed: show the message). Failures never masquerade as cancellations.
+ * (failed: show the message). Failures are not reported as cancellations,
+ * except where a platform backend cannot tell them apart (KDE's portal
+ * backend reports a failed KWin reply as cancelled; see the manual
+ * checklist's sign-off item).
  */
 export type PickColorOutcome =
   | { status: "picked"; hex: string }
@@ -167,12 +170,29 @@ export type NativePickInvoke = (command: string, args?: Record<string, unknown>)
 /** macOS/Linux path: the native command returns the same outcome shape. */
 export async function pickWithNativePicker(
   run: NativePickInvoke = command => invoke(command),
+  // The native side bounds itself at 600 s; this slightly longer bound
+  // covers a lost IPC reply or a wedged command task, which would
+  // otherwise leave the form locked (Cancel disabled, Esc swallowed)
+  // with only window-chrome close as an escape. The host pick lock
+  // still stops a re-pick stacking on a native picker that is live.
+  timeoutMs = 660_000,
 ): Promise<PickColorOutcome> {
   let result: unknown;
+  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    result = await run("pick_screen_color");
+    result = await Promise.race([
+      (async () => run("pick_screen_color"))(),
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(
+          () => reject(new Error("The system color picker did not answer in time; finish or cancel it before picking again.")),
+          timeoutMs,
+        );
+      }),
+    ]);
   } catch (error) {
     return { status: "failed", message: failureMessage(error) };
+  } finally {
+    clearTimeout(timer);
   }
   if (result && typeof result === "object") {
     const { status, hex } = result as { status?: unknown; hex?: unknown };
