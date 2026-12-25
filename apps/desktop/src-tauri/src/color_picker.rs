@@ -776,6 +776,9 @@ mod tests {
         // racing the global lock other tests use. Pins the boundary so a
         // regression dropping expiry (dead holder disables picking until
         // restart) cannot stay green.
+        // Pin the documented lease length itself, not just the boundary
+        // relative to it: docs/checklist promise 900 s.
+        assert_eq!(PICK_LEASE, std::time::Duration::from_secs(900));
         let start = std::time::Instant::now();
         let mut state = PickLockState { lease: None };
         assert!(state.acquire_at("dialog-a", start));

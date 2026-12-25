@@ -4,6 +4,10 @@ import { detectDialogPlatform, type CustomColorSnapshot, type DialogPlatform } f
 import { pickScreenColor, pickerAvailable, type PickColorOutcome } from "./eyedropper";
 
 type Mode = "Hex" | "RGB" | "CMYK";
+function parseValues(mode: Mode, values: string[]) {
+  return mode === "Hex" ? parseHexColorInput(values[0]) : mode === "RGB" ? parseRgbColorInput(values[0], values[1], values[2])
+    : parseCmykColorInput(values[0], values[1], values[2], values[3]);
+}
 function valuesFor(mode: Mode, hex: string): string[] {
   const rgb = hexToRgb(hex)!;
   return mode === "Hex" ? [hex] : mode === "RGB" ? Object.values(rgb).map(String) : Object.values(rgbToCmyk(rgb.r, rgb.g, rgb.b)).map(String);
@@ -25,6 +29,10 @@ export function CustomColorForm({ initial, onSubmit, onCancel, onClear, onReady,
   // the pick must read the mode the form is actually switching to.
   const modeRef = useRef<Mode>("Hex");
   const [values, setValues] = useState([initial.color ?? "#111111"]);
+  // Same synchronous mirror for values: same-task edit+submit/mode-change
+  // must act on the edit, not the pre-edit render's parsed closure.
+  const valuesRef = useRef([initial.color ?? "#111111"]);
+  const applyValues = (next: string[]) => { valuesRef.current = next; setValues(next); };
   const [picking, setPicking] = useState(false);
   // Once cancel is requested the host is closing this dialog; a pick
   // launched in that window would outlive it (native pickers don't abort).
@@ -88,8 +96,7 @@ export function CustomColorForm({ initial, onSubmit, onCancel, onClear, onReady,
     return () => document.removeEventListener("keydown", guard, true);
   }, [picking, platform]);
   const showPicker = pickColor !== undefined || pickerAvailable({ platform });
-  const parsed = mode === "Hex" ? parseHexColorInput(values[0]) : mode === "RGB" ? parseRgbColorInput(values[0], values[1], values[2])
-    : parseCmykColorInput(values[0], values[1], values[2], values[3]);
+  const parsed = parseValues(mode, values);
   useEffect(() => { if (!busy) submitting.current = false; }, [busy, error]);
   useEffect(() => {
     if (form.current) onReady?.(form.current);
@@ -102,20 +109,25 @@ export function CustomColorForm({ initial, onSubmit, onCancel, onClear, onReady,
       const modifier = platform === "macos" ? event.metaKey : event.ctrlKey;
       if (event.key === "Escape" || modifier && event.key.toLowerCase() === "w") { event.preventDefault(); event.stopPropagation(); requestCancel(); }
       if (event.key === "F5" || modifier && event.key.toLowerCase() === "r") event.preventDefault();
-    }} onSubmit={event => { event.preventDefault(); if (!parsed.ok || busy || picking || pickingRef.current || closing || closingRef.current || submitting.current || composing.current) return; submitting.current = true; onSubmit(parsed.hex); }}>
+    }} onSubmit={event => { event.preventDefault(); const current = parseValues(modeRef.current, valuesRef.current); if (!current.ok || busy || picking || pickingRef.current || closing || closingRef.current || submitting.current || composing.current) return; submitting.current = true; onSubmit(current.hex); }}>
     <div className="cd-dialog-fit-body"><h2>Custom Color {initial.swatch}, Slot {initial.slot}</h2>
       <label>Color mode<select className="native-dialog-panel-select" autoFocus value={mode} disabled={busy || picking || closing} onChange={event => {
         // Same-task dispatch can reach here before disabled flushes; a mode
         // change mid-pick would strand the picked values under wrong labels.
         if (pickingRef.current || closingRef.current || submitting.current || busy) return;
-        if (!parsed.ok) return;
-        const next = event.target.value as Mode; modeRef.current = next; setMode(next); setValues(valuesFor(next, parsed.hex));
+        const current = parseValues(modeRef.current, valuesRef.current);
+        if (!current.ok) return;
+        const next = event.target.value as Mode; modeRef.current = next; setMode(next); applyValues(valuesFor(next, current.hex));
         setPickNotice(null); setPickError(null);
       }}>{(["Hex", "RGB", "CMYK"] as const).map(value => <option key={value}>{value}</option>)}</select></label>
       <div className="cd-page-size-fields">{labels.map((label, index) => <label key={label}>{label}<input type="text" inputMode={mode === "Hex" ? "text" : "decimal"}
         value={values[index]} disabled={busy || picking || closing} aria-invalid={!parsed.ok} aria-describedby="custom-color-error" onChange={event => {
           if (pickingRef.current || closingRef.current || submitting.current || busy) return;
-          setValues(current => current.map((value, i) => i === index ? event.target.value : value));
+          // Stale input from before a same-task mode change: its index
+          // belongs to the old mode's labels, so the edit must not land
+          // in the new mode's array.
+          if (modeRef.current !== mode) return;
+          applyValues(valuesRef.current.map((value, i) => i === index ? event.target.value : value));
           setPickNotice(null); setPickError(null);
         }} /></label>)}</div>
       <div className="custom-color-preview" role="img" aria-label={`Color preview: ${parsed.ok ? parsed.hex : "invalid color"}`}
@@ -140,7 +152,7 @@ export function CustomColorForm({ initial, onSubmit, onCancel, onClear, onReady,
             // untouched; a failure is shown as one (the KDE portal backend
             // is the documented exception: it reports failures as cancels).
             if (outcome.status === "picked") {
-              setValues(valuesFor(modeAtPick, outcome.hex));
+              applyValues(valuesFor(modeAtPick, outcome.hex));
               setPickNotice(`Picked ${outcome.hex}.`);
             } else if (outcome.status === "cancelled") setPickNotice("Picking cancelled.");
             else { setPickNotice(null); setPickError(outcome.message); }

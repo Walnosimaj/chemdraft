@@ -170,12 +170,13 @@ export type NativePickInvoke = (command: string, args?: Record<string, unknown>)
 /** macOS/Linux path: the native command returns the same outcome shape. */
 export async function pickWithNativePicker(
   run: NativePickInvoke = command => invoke(command),
-  // The native side bounds itself at 600 s; this slightly longer bound
-  // covers a lost IPC reply or a wedged command task, which would
+  // The native waits are bounded (600 s sampler/response, plus stacked
+  // bounded portal stages on Linux); this longer bound covers a lost
+  // IPC reply or a wedged command task, which would
   // otherwise leave the form locked (Cancel disabled, Esc swallowed)
   // with only window-chrome close as an escape. The host pick lock
   // still stops a re-pick stacking on a native picker that is live.
-  timeoutMs = 660_000,
+  timeoutMs = 720_000,
 ): Promise<PickColorOutcome> {
   let result: unknown;
   let timer: ReturnType<typeof setTimeout> | undefined;

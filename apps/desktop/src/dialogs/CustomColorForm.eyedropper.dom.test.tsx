@@ -100,6 +100,49 @@ describe("CustomColorForm eyedropper", () => {
     expect(inputs()).toEqual(["51", "102", "153"]);
   });
 
+  it("same-task edit then submit/mode-change acts on the edit, not stale parsed", async () => {
+    const submit = vi.fn();
+    await render({ onSubmit: submit });
+    const hex = element.querySelector<HTMLInputElement>("input")!;
+    const setHex = (value: string) => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(hex, value);
+      hex.dispatchEvent(new Event("input", { bubbles: true }));
+    };
+    // Edit + mode change in one task: conversion uses the edited color.
+    const select = element.querySelector("select")!;
+    await act(async () => {
+      setHex("#ff0000");
+      select.value = "RGB";
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    expect(inputs()).toEqual(["255", "0", "0"]);
+  });
+
+  it("stale Hex input edit after a same-task mode change does not land in RGB", async () => {
+    await render();
+    const hex2 = element.querySelector<HTMLInputElement>("input")!;
+    const select2 = element.querySelector("select")!;
+    await act(async () => {
+      select2.value = "RGB";
+      select2.dispatchEvent(new Event("change", { bubbles: true }));
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(hex2, "#000000");
+      hex2.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(inputs()).toEqual(["17", "17", "17"]);
+  });
+
+  it("same-task edit then submit submits the edited color", async () => {
+    const submit = vi.fn();
+    await render({ onSubmit: submit });
+    const hex3 = element.querySelector<HTMLInputElement>("input")!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(hex3, "#00ff00");
+      hex3.dispatchEvent(new Event("input", { bubbles: true }));
+      element.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    });
+    expect(submit).toHaveBeenCalledWith("#00ff00");
+  });
+
   it("locks the form while picking, swallows Esc/Cmd+W, and survives a rejecting picker", async () => {
     const cancel = vi.fn();
     const submit = vi.fn();

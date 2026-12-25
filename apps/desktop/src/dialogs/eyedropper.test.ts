@@ -66,8 +66,8 @@ describe("eyedropper", () => {
   });
 
   it("native picker: a never-answering command times out as a failure", async () => {
-    // The native side bounds itself at 600 s; the frontend bound (660 s
-    // default, shortened here) covers a lost IPC reply or wedged command,
+    // The native waits are bounded; the frontend bound (720 s default,
+    // shortened here) covers a lost IPC reply or wedged command,
     // which would otherwise lock the form indefinitely.
     vi.useFakeTimers();
     try {
@@ -80,6 +80,22 @@ describe("eyedropper", () => {
       // A late answer after the timeout is discarded, not applied.
       settle({ status: "picked", hex: "#336699" });
       await vi.advanceTimersByTimeAsync(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("native picker: the default bound is exactly 720 s", async () => {
+    vi.useFakeTimers();
+    try {
+      let resolved = false;
+      const pending = pickWithNativePicker(() => new Promise(() => {}))
+        .then(outcome => { resolved = true; return outcome; });
+      await vi.advanceTimersByTimeAsync(719_999);
+      expect(resolved).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      await expect(pending).resolves.toEqual(
+        { status: "failed", message: "The system color picker did not answer in time; finish or cancel it before picking again." });
     } finally {
       vi.useRealTimers();
     }
